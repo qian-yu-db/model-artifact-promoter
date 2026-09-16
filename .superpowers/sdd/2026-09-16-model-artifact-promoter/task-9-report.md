@@ -125,3 +125,75 @@ exit 0
 ```text
 feat: reconcile prior promotion attempts
 ```
+
+## Review Fix Round 1
+
+### Changed Behavior
+
+- `force_new_version=True` now starts a new attempt even when multiple pending
+  model versions are visible.
+- Default reconciliation still raises `DESTINATION_CONFLICT` for multiple
+  pending versions.
+- Stable manifest identity validation still runs before action selection, so
+  incomplete or conflicting identity remains blocking under force.
+
+### TDD Evidence
+
+RED command:
+
+```text
+.venv/bin/python -m pytest tests/unit/test_reconcile.py::test_force_new_starts_new_with_multiple_pending_versions -v
+```
+
+RED result:
+
+```text
+collected 1 item
+tests/unit/test_reconcile.py::test_force_new_starts_new_with_multiple_pending_versions FAILED [100%]
+E   model_artifact_promoter.errors.PromotionError: multiple pending destination model versions were found
+============================== 1 failed in 0.09s ===============================
+```
+
+Focused GREEN command and result:
+
+```text
+.venv/bin/python -m pytest tests/unit/test_reconcile.py -v
+collected 27 items
+============================== 27 passed in 0.04s ==============================
+```
+
+Full-suite command and result:
+
+```text
+.venv/bin/python -m pytest -v
+collected 165 items
+============================= 165 passed in 0.81s ==============================
+```
+
+Diff validation:
+
+```text
+git diff --check
+exit 0
+```
+
+### Self-review
+
+- The production change is limited to gating the multiple-pending conflict on
+  the default, non-force path.
+- The existing default multiple-pending conflict test remains green.
+- The existing forced conflicting-manifest-identity test remains green because
+  identity validation is action-independent and precedes force handling.
+- No search, retry, mutation, deletion, or registration ownership behavior was
+  changed.
+
+### Concerns
+
+- No blocking concerns. The separately ledgered report-file hygiene Minor was
+  intentionally left unchanged in this fix round.
+
+### Commit
+
+```text
+fix: honor force with pending versions
+```

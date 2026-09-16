@@ -169,6 +169,19 @@ def test_force_new_does_not_reuse_ready(destination_connection):
     assert decision.action is ReconciliationAction.START_NEW
 
 
+def test_force_new_starts_new_with_multiple_pending_versions(
+    destination_connection,
+):
+    destination_connection.mlflow_client.search_model_versions.return_value = [
+        matching_version("6", "PENDING_REGISTRATION", "run-6"),
+        matching_version("7", "PENDING_REGISTRATION", "run-7"),
+    ]
+
+    decision = decide(destination_connection, force_new_version=True)
+
+    assert decision.action is ReconciliationAction.START_NEW
+
+
 def test_force_new_preserves_prior_manifest_identity(destination_connection):
     destination_connection.mlflow_client.search_model_versions.return_value = [
         matching_version(

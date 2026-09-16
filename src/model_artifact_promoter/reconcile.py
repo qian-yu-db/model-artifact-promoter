@@ -494,7 +494,7 @@ def decide_reconciliation(
             model_version=str(selected.value.version),
         )
 
-    if len(pending) > 1:
+    if not force_new_version and len(pending) > 1:
         raise _promotion_error(
             code=PromotionErrorCode.DESTINATION_CONFLICT,
             message="multiple pending destination model versions were found",
