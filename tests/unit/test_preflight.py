@@ -56,6 +56,22 @@ def test_missing_experiment_is_created_after_namespace_validation(promotion_requ
     assert context.destination_experiment_id == "exp-22"
 
 
+def test_root_experiment_is_created_without_parent_directory(connections):
+    request = PromotionRequest(
+        source_model_name="dev.ml.churn",
+        source_model_version=5,
+        destination_model_name="prod.ml.churn",
+        destination_experiment_name="/promotions",
+    )
+    connections.destination.mlflow_client.get_experiment_by_name.return_value = None
+    connections.destination.mlflow_client.create_experiment.return_value = "exp-root"
+
+    context = run_preflight(request, connections.source, connections.destination)
+
+    connections.destination.workspace_client.workspace.mkdirs.assert_not_called()
+    assert context.destination_experiment_id == "exp-root"
+
+
 def test_existing_experiment_is_reused(promotion_request, connections):
     connections.destination.mlflow_client.get_experiment_by_name.return_value = SimpleNamespace(
         experiment_id="existing-exp"

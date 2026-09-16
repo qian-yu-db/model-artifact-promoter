@@ -180,13 +180,14 @@ def _destination_experiment_id(
         return existing.experiment_id
 
     parent = request.destination_experiment_name.rsplit("/", 1)[0]
-    _call(
-        lambda: destination.workspace_client.workspace.mkdirs(parent),
-        request=request,
-        source_identity=source_identity,
-        destination_identity=destination_identity,
-        action="creating the destination experiment parent directory",
-    )
+    if parent:
+        _call(
+            lambda: destination.workspace_client.workspace.mkdirs(parent),
+            request=request,
+            source_identity=source_identity,
+            destination_identity=destination_identity,
+            action="creating the destination experiment parent directory",
+        )
     try:
         return _call(
             lambda: destination.mlflow_client.create_experiment(
