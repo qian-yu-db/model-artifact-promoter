@@ -357,6 +357,11 @@ def _assert_bundle_matches_inputs(
         raise ValueError("existing bundle creation timestamp does not match request")
 
 
+def _path_identity(path: Path) -> tuple[int, int]:
+    status = path.stat(follow_symlinks=False)
+    return status.st_dev, status.st_ino
+
+
 def load_verified_bundle(bundle_root: Path) -> TransferBundle:
     """Load a bundle only after authenticating its manifest and model tree."""
     root = Path(bundle_root)
@@ -480,10 +485,8 @@ def create_bundle(
         )
         load_verified_bundle(staging)
         try:
-            staging.rename(root)
-        except OSError:
-            if not root.exists() and not root.is_symlink():
-                raise
+            root.mkdir()
+        except FileExistsError:
             winner = load_verified_bundle(root)
             _assert_bundle_matches_inputs(
                 winner,
@@ -496,6 +499,27 @@ def create_bundle(
                 created_at=created_at,
             )
             return winner
+        owned_root_identity = _path_identity(root)
+        try:
+            for child in staging.iterdir():
+                child.rename(root / child.name)
+            return load_verified_bundle(root)
+        except Exception:
+            if root.exists() or root.is_symlink():
+                if _path_identity(root) != owned_root_identity:
+                    winner = load_verified_bundle(root)
+                    _assert_bundle_matches_inputs(
+                        winner,
+                        source=source,
+                        source_artifact_uri=source_artifact_uri,
+                        destination=destination,
+                        metadata=metadata,
+                        package_version=package_version,
+                        files=files,
+                        created_at=created_at,
+                    )
+                    return winner
+                shutil.rmtree(root)
+            raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    return load_verified_bundle(root)

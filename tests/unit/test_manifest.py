@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import model_artifact_promoter.manifest as manifest_module
 from model_artifact_promoter.manifest import (
     MANIFEST_SCHEMA_VERSION,
     TransferManifest,
@@ -210,16 +211,14 @@ def test_create_bundle_does_not_remove_concurrently_created_target(
 ):
     source_dir = valid_source_tree(tmp_path)
     bundle_root = tmp_path / "bundle"
-    original_rename = Path.rename
+    original_mkdir = Path.mkdir
 
-    def racing_rename(path, target):
-        target = Path(target)
-        if target == bundle_root and not target.exists():
-            target.mkdir()
-            raise FileExistsError(str(path))
-        return original_rename(path, target)
+    def racing_mkdir(path, *args, **kwargs):
+        if path == bundle_root and not path.exists():
+            original_mkdir(path)
+        return original_mkdir(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "rename", racing_rename)
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
     with pytest.raises(ValueError, match="bundle root inventory"):
         build_test_bundle(
             bundle_root=bundle_root,
@@ -228,6 +227,26 @@ def test_create_bundle_does_not_remove_concurrently_created_target(
             selected_metadata=selected_metadata,
         )
     assert bundle_root.is_dir()
+
+
+def test_native_publication_preserves_concurrently_created_empty_target(
+    tmp_path, source_reference, selected_metadata, monkeypatch
+):
+    source_dir = valid_source_tree(tmp_path)
+    bundle_root = tmp_path / "bundle"
+    original_copy_tree = manifest_module._copy_tree
+
+    def copy_then_publish_empty_racer(source, destination, files):
+        original_copy_tree(source, destination, files)
+        bundle_root.mkdir()
+
+    monkeypatch.setattr(manifest_module, "_copy_tree", copy_then_publish_empty_racer)
+    with pytest.raises(ValueError, match="bundle root inventory"):
+        build_test_bundle(
+            source_dir, bundle_root, source_reference, selected_metadata
+        )
+    assert bundle_root.is_dir()
+    assert tuple(bundle_root.iterdir()) == ()
 
 
 def test_publication_failure_never_exposes_partial_target(
