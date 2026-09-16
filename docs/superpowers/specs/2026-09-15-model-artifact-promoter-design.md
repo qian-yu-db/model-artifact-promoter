@@ -1,7 +1,7 @@
 # Model Artifact Promoter Design
 
 Date: 2026-09-15  
-Status: Approved in design discussion; awaiting written-spec review
+Status: Approved for implementation planning
 
 ## Summary
 
