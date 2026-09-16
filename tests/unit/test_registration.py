@@ -643,3 +643,30 @@ def test_ambiguous_owner_write_proceeds_only_when_reread_confirms_token(
     assert state["params"][CREATE_OWNER_PARAM]
     client.log_param.assert_called_once()
     client.create_model_version.assert_called_once()
+
+
+@pytest.mark.parametrize("status", ["PENDING_REGISTRATION", "FAILED_REGISTRATION"])
+def test_resume_rejects_wrong_run_before_non_ready_status_handling(
+    bundle, promotion_request, destination_connection, status
+):
+    client = destination_connection.mlflow_client
+    conflicting = version("7", status, expected_version_tags(bundle))
+    conflicting.run_id = "another-run"
+    client.get_model_version.return_value = conflicting
+    configure_run_identity(client, bundle)
+    sleep = MagicMock(
+        side_effect=AssertionError("wrong-run version must fail without polling")
+    )
+
+    with pytest.raises(PromotionError) as raised:
+        resume_and_verify(
+            bundle=bundle,
+            model_version="7",
+            expected_run_id="dst-run",
+            request=promotion_request,
+            connection=destination_connection,
+            sleep=sleep,
+        )
+
+    assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
+    sleep.assert_not_called()

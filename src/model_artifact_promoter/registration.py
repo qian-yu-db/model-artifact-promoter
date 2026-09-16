@@ -688,6 +688,18 @@ def _poll_and_verify(
         if monotonic() >= deadline:
             raise_timeout()
 
+        if str(getattr(current, "run_id", "")) != expected_run_id:
+            raise _error(
+                bundle=bundle,
+                code=PromotionErrorCode.DESTINATION_CONFLICT,
+                message="destination model version points to a different run",
+                retryable=False,
+                destination_run_id=expected_run_id,
+                model_name=model_name,
+                model_version=model_version,
+                phase=PromotionPhase.VERIFICATION,
+            )
+
         status = str(getattr(current, "status", ""))
         if status == "READY":
             return _verify_ready_version(
