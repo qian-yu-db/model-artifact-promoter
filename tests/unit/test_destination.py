@@ -16,7 +16,11 @@ from model_artifact_promoter.metadata import MetricRecord, SelectedMetadata
 from model_artifact_promoter.models import SourceReference
 from model_artifact_promoter.provenance import TAG_ATTEMPT_ID, TAG_TRANSFER_STATE, provenance_tags
 from model_artifact_promoter.retry import RetryPolicy
-from tests.unit.fakes import mlflow_not_found_error, resource_already_exists_error
+from tests.unit.fakes import (
+    mlflow_http_error,
+    mlflow_not_found_error,
+    resource_already_exists_error,
+)
 
 
 def source_from_bundle(bundle):
@@ -248,7 +252,27 @@ def test_ambiguous_run_create_reconciles_without_second_create(
 
     assert result.run_id == "dst-run"
     client.create_run.assert_called_once()
-    assert TAG_ATTEMPT_ID in client.search_runs.call_args.kwargs["filter_string"]
+    assert client.search_runs.call_args.kwargs["filter_string"] == (
+        f"tags.`{TAG_ATTEMPT_ID}` = 'attempt-1'"
+    )
+
+
+def test_unsafe_attempt_id_is_rejected_before_run_creation(
+    bundle, destination_connection
+):
+    with pytest.raises(PromotionError) as raised:
+        write_destination_run(
+            bundle=bundle,
+            connection=destination_connection,
+            experiment_id="dst-exp",
+            attempt_id="attempt'1",
+            forced=False,
+        )
+
+    assert raised.value.code is PromotionErrorCode.INVALID_INPUT
+    assert raised.value.retryable is False
+    destination_connection.mlflow_client.create_run.assert_not_called()
+    destination_connection.mlflow_client.search_runs.assert_not_called()
 
 
 def test_ambiguous_run_create_with_multiple_matches_is_a_conflict(
@@ -363,3 +387,47 @@ def test_model_create_race_rereads_winner(bundle, destination_connection):
 
     assert result.description == "winner"
     assert client.get_registered_model.call_count == 2
+
+
+def test_transient_model_reread_after_successful_create_is_retryable(
+    bundle, destination_connection
+):
+    client = destination_connection.mlflow_client
+    reread_error = requests.ConnectionError("reread interrupted")
+    client.get_registered_model.side_effect = [
+        mlflow_not_found_error(),
+        reread_error,
+    ]
+
+    with pytest.raises(PromotionError) as raised:
+        ensure_registered_model(
+            bundle=bundle,
+            connection=destination_connection,
+            model_name="prod.ml.churn",
+        )
+
+    assert raised.value.retryable is True
+    assert raised.value.cause is reread_error
+
+
+def test_permanent_model_reread_after_ambiguous_create_is_not_retryable(
+    bundle, destination_connection
+):
+    client = destination_connection.mlflow_client
+    create_error = requests.ConnectionError("create response lost")
+    reread_error = mlflow_http_error(403)
+    client.get_registered_model.side_effect = [
+        mlflow_not_found_error(),
+        reread_error,
+    ]
+    client.create_registered_model.side_effect = create_error
+
+    with pytest.raises(PromotionError) as raised:
+        ensure_registered_model(
+            bundle=bundle,
+            connection=destination_connection,
+            model_name="prod.ml.churn",
+        )
+
+    assert raised.value.retryable is False
+    assert raised.value.cause is reread_error

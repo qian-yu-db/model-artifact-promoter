@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Iterable, Sequence, TypeVar
 
@@ -39,6 +40,7 @@ from model_artifact_promoter.retry import (
 
 
 _BATCH_SIZE = 100
+_SAFE_ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _T = TypeVar("_T")
 
 
@@ -267,11 +269,10 @@ def _reconcile_created_run(
     create_error: Exception,
 ) -> Any:
     client = connection.mlflow_client
-    escaped_attempt_id = attempt_id.replace("'", "\\'")
     try:
         matches = client.search_runs(
             experiment_ids=[experiment_id],
-            filter_string=f"tags.`{TAG_ATTEMPT_ID}` = '{escaped_attempt_id}'",
+            filter_string=f"tags.`{TAG_ATTEMPT_ID}` = '{attempt_id}'",
             max_results=2,
         )
     except Exception as search_error:
@@ -387,6 +388,14 @@ def write_destination_run(
     sleep: Callable[[float], None] = time.sleep,
 ) -> DestinationRun:
     """Create, populate, verify, and finish one destination run."""
+    if not isinstance(attempt_id, str) or _SAFE_ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise _destination_error(
+            bundle=bundle,
+            code=PromotionErrorCode.INVALID_INPUT,
+            message="attempt ID contains unsupported characters",
+            retryable=False,
+            experiment_id=experiment_id,
+        )
     created = _create_run_once(
         bundle=bundle,
         connection=connection,
@@ -554,13 +563,12 @@ def ensure_registered_model(
     try:
         return client.get_registered_model(model_name)
     except Exception as reread_error:
-        cause = create_error or reread_error
         raise _destination_error(
             bundle=bundle,
             code=PromotionErrorCode.REGISTRATION_FAILED,
             message="destination registered model creation could not be verified",
-            retryable=create_error is not None and is_transient_exception(create_error),
+            retryable=is_transient_exception(reread_error),
             model_name=model_name,
-            cause=cause,
+            cause=reread_error,
             phase=PromotionPhase.REGISTRATION,
         ) from reread_error
