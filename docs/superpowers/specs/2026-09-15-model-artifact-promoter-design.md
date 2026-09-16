@@ -286,6 +286,8 @@ deleted after the invocation; its path is not promised after failure.
 - Creates a new destination run in the resolved experiment with a clear
   promotion run name and provenance tags.
 - Copies selected parameters, metric histories, and run tags.
+- Verifies the selected run metadata before registration so a model version is
+  never created from a partially populated promotion run.
 - Uploads the entire validated `model/` directory under the destination run's
   `model` artifact path using `MlflowClient.log_artifacts`.
 - Downloads the uploaded directory through the destination client and compares
@@ -345,6 +347,10 @@ Default reconciliation behavior:
 
 - Matching `READY` version with verified provenance, manifest, and artifacts:
   return it as `REUSED`.
+- Matching `READY` version with conflicting run metadata or artifacts: raise a
+  non-retryable destination-conflict error; do not create a duplicate.
+- Matching `READY` version with only missing mutable model-version description
+  or tags: repair and verify that metadata before returning `REUSED`.
 - Matching `PENDING_REGISTRATION` version: resume polling and verification; do
   not create another version.
 - Fully uploaded, checksum-verified destination run without a model version:
@@ -404,8 +410,10 @@ environment policy.
 Missing allowlisted keys, unsupported values, invalid destination keys, and
 metadata write failures are errors. The package never silently omits requested
 metadata. A `READY` version is reused only after required provenance and
-manifest metadata are verified; repairable missing package-owned tags are
-reapplied before reuse.
+manifest metadata are verified. Missing mutable model-version description or
+tags are reapplied before reuse. A destination run metadata or artifact
+mismatch is treated as a destination conflict rather than repaired or bypassed
+with an automatic duplicate.
 
 ## Error model
 
