@@ -96,3 +96,38 @@ def test_attempt_budget_reraises_last_error():
 def test_invalid_policy_is_rejected(factory):
     with pytest.raises(ValueError):
         factory()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_attempts", 1.5),
+        ("max_attempts", True),
+        ("max_attempts", float("nan")),
+        ("max_attempts", float("inf")),
+        ("max_elapsed_seconds", float("nan")),
+        ("max_elapsed_seconds", float("inf")),
+        ("base_delay", float("nan")),
+        ("max_delay", float("nan")),
+        ("max_delay", float("inf")),
+    ],
+)
+# Production break caught: non-finite and inappropriate numeric values must not disable retry limits.
+def test_non_finite_or_inappropriate_numeric_policy_values_are_rejected(field, value):
+    with pytest.raises(ValueError):
+        RetryPolicy(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_attempts", "5"),
+        ("max_elapsed_seconds", "60"),
+        ("base_delay", "0.5"),
+        ("max_delay", "8"),
+    ],
+)
+# Production break caught: non-numeric policy values must be rejected with the public validation error.
+def test_non_numeric_policy_values_are_rejected(field, value):
+    with pytest.raises(ValueError):
+        RetryPolicy(**{field: value})

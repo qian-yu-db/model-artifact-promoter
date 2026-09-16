@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 import random
 import time
 from typing import Callable, TypeVar
@@ -18,6 +19,14 @@ class RetryPolicy:
     max_delay: float = 8
 
     def __post_init__(self) -> None:
+        if not isinstance(self.max_attempts, int) or isinstance(self.max_attempts, bool):
+            raise ValueError("max_attempts must be an integer")
+        for field_name in ("max_elapsed_seconds", "base_delay", "max_delay"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{field_name} must be a finite number")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"{field_name} must be a finite number")
         if self.max_attempts <= 0:
             raise ValueError("max_attempts must be positive")
         if self.max_elapsed_seconds <= 0:
