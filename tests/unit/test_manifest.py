@@ -249,6 +249,34 @@ def test_native_publication_preserves_concurrently_created_empty_target(
     assert tuple(bundle_root.iterdir()) == ()
 
 
+def test_publication_cleanup_preserves_foreign_content_added_after_allocation(
+    tmp_path, source_reference, selected_metadata, monkeypatch
+):
+    source_dir = valid_source_tree(tmp_path)
+    bundle_root = tmp_path / "bundle"
+    foreign_file = bundle_root / "foreign.txt"
+    original_load_verified_bundle = manifest_module.load_verified_bundle
+    injected = False
+
+    def load_with_publication_racer(root):
+        nonlocal injected
+        root = Path(root)
+        if root == bundle_root and not injected:
+            foreign_file.write_text("foreign content", encoding="utf-8")
+            injected = True
+        return original_load_verified_bundle(root)
+
+    monkeypatch.setattr(
+        manifest_module, "load_verified_bundle", load_with_publication_racer
+    )
+    with pytest.raises(ValueError, match="bundle root inventory"):
+        build_test_bundle(
+            source_dir, bundle_root, source_reference, selected_metadata
+        )
+    assert injected
+    assert foreign_file.read_text(encoding="utf-8") == "foreign content"
+
+
 def test_publication_failure_never_exposes_partial_target(
     tmp_path, source_reference, selected_metadata, monkeypatch
 ):

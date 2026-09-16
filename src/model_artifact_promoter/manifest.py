@@ -362,6 +362,55 @@ def _path_identity(path: Path) -> tuple[int, int]:
     return status.st_dev, status.st_ino
 
 
+def _snapshot_owned_paths(
+    root: Path,
+) -> tuple[tuple[Path, tuple[int, int], str | None], ...]:
+    paths = tuple(root.rglob("*"))
+    return tuple(
+        (
+            path.relative_to(root),
+            _path_identity(path),
+            None if path.is_dir() else _sha256_file(path),
+        )
+        for path in paths
+    )
+
+
+def _remove_owned_paths(
+    root: Path,
+    root_identity: tuple[int, int],
+    owned_paths: tuple[tuple[Path, tuple[int, int], str | None], ...],
+) -> None:
+    try:
+        if _path_identity(root) != root_identity:
+            return
+    except FileNotFoundError:
+        return
+
+    for relative_path, identity, sha256 in sorted(
+        owned_paths,
+        key=lambda item: len(item[0].parts),
+        reverse=True,
+    ):
+        path = root / relative_path
+        try:
+            if _path_identity(path) != identity or path.is_symlink():
+                continue
+            if sha256 is None:
+                if path.is_dir():
+                    path.rmdir()
+            elif path.is_file() and _sha256_file(path) == sha256:
+                path.unlink()
+        except (FileNotFoundError, OSError):
+            continue
+
+    try:
+        if _path_identity(root) == root_identity:
+            root.rmdir()
+    except (FileNotFoundError, OSError):
+        pass
+
+
 def load_verified_bundle(bundle_root: Path) -> TransferBundle:
     """Load a bundle only after authenticating its manifest and model tree."""
     root = Path(bundle_root)
@@ -484,6 +533,7 @@ def create_bundle(
             manifest_sha256, encoding="ascii"
         )
         load_verified_bundle(staging)
+        owned_paths = _snapshot_owned_paths(staging)
         try:
             root.mkdir()
         except FileExistsError:
@@ -519,7 +569,7 @@ def create_bundle(
                         created_at=created_at,
                     )
                     return winner
-                shutil.rmtree(root)
+                _remove_owned_paths(root, owned_root_identity, owned_paths)
             raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
