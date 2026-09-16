@@ -11,6 +11,7 @@ from model_artifact_promoter.manifest import (
     load_verified_bundle,
     verify_tree,
 )
+from model_artifact_promoter.metadata import SelectedMetadata
 
 
 def valid_source_tree(tmp_path):
@@ -136,6 +137,56 @@ def test_create_bundle_reuses_matching_verified_existing_bundle(
     assert reused.manifest_sha256 == valid_bundle.manifest_sha256
 
 
+@pytest.mark.parametrize(
+    ("drift", "message"),
+    [
+        ("source_artifacts", "source artifacts"),
+        ("source_artifact_uri", "source artifact URI"),
+        ("metadata", "metadata"),
+        ("package_version", "package version"),
+    ],
+)
+def test_create_bundle_rejects_verified_existing_bundle_input_drift(
+    tmp_path, source_reference, selected_metadata, drift, message
+):
+    source_dir = valid_source_tree(tmp_path)
+    bundle_root = tmp_path / "bundle"
+    build_test_bundle(
+        source_dir, bundle_root, source_reference, selected_metadata
+    )
+    source_artifact_uri = "dbfs:/model/artifacts"
+    metadata = selected_metadata
+    package_version = "0.1.0"
+    if drift == "source_artifacts":
+        source_dir.joinpath("weights.bin").write_bytes(b"new weights")
+    elif drift == "source_artifact_uri":
+        source_artifact_uri = "dbfs:/model/new-artifacts"
+    elif drift == "metadata":
+        metadata = SelectedMetadata(
+            params={"threshold": "0.8"},
+            metrics={},
+            run_tags={},
+            model_version_tags={},
+            registered_model_description="Churn model",
+            model_version_description="Candidate",
+        )
+    else:
+        package_version = "0.2.0"
+
+    with pytest.raises(ValueError, match=message):
+        create_bundle(
+            source_dir=source_dir,
+            bundle_root=bundle_root,
+            source=source_reference,
+            source_artifact_uri=source_artifact_uri,
+            destination_model_name="prod.ml.churn",
+            destination_experiment_name="/Users/team/promotions",
+            metadata=metadata,
+            package_version=package_version,
+            created_at="2026-09-15T12:00:00+00:00",
+        )
+
+
 def test_create_bundle_never_overwrites_unverified_existing_content(
     tmp_path, source_reference, selected_metadata
 ):
@@ -159,16 +210,17 @@ def test_create_bundle_does_not_remove_concurrently_created_target(
 ):
     source_dir = valid_source_tree(tmp_path)
     bundle_root = tmp_path / "bundle"
-    original_mkdir = Path.mkdir
+    original_rename = Path.rename
 
-    def racing_mkdir(path, *args, **kwargs):
-        if path == bundle_root and not path.exists():
-            original_mkdir(path)
+    def racing_rename(path, target):
+        target = Path(target)
+        if target == bundle_root and not target.exists():
+            target.mkdir()
             raise FileExistsError(str(path))
-        return original_mkdir(path, *args, **kwargs)
+        return original_rename(path, target)
 
-    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
-    with pytest.raises(FileExistsError):
+    monkeypatch.setattr(Path, "rename", racing_rename)
+    with pytest.raises(ValueError, match="bundle root inventory"):
         build_test_bundle(
             bundle_root=bundle_root,
             source_dir=source_dir,
@@ -176,6 +228,67 @@ def test_create_bundle_does_not_remove_concurrently_created_target(
             selected_metadata=selected_metadata,
         )
     assert bundle_root.is_dir()
+
+
+def test_publication_failure_never_exposes_partial_target(
+    tmp_path, source_reference, selected_metadata, monkeypatch
+):
+    source_dir = valid_source_tree(tmp_path)
+    bundle_root = tmp_path / "bundle"
+    original_rename = Path.rename
+    child_moves = 0
+
+    def failing_rename(path, target):
+        nonlocal child_moves
+        target = Path(target)
+        if target == bundle_root:
+            raise OSError("simulated atomic publication failure")
+        if target.parent == bundle_root:
+            child_moves += 1
+            if child_moves == 2:
+                raise OSError("simulated child publication failure")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    with pytest.raises(OSError, match="publication failure"):
+        build_test_bundle(
+            source_dir, bundle_root, source_reference, selected_metadata
+        )
+    assert not bundle_root.exists()
+
+
+def test_concurrently_published_verified_winner_is_preserved_and_reused(
+    tmp_path, source_reference, selected_metadata, monkeypatch
+):
+    source_dir = valid_source_tree(tmp_path)
+    winner = build_test_bundle(
+        source_dir,
+        tmp_path / "winner",
+        source_reference,
+        selected_metadata,
+    )
+    winner_root = winner.root
+    bundle_root = tmp_path / "bundle"
+    original_rename = Path.rename
+    published = False
+
+    def racing_rename(path, target):
+        nonlocal published
+        target = Path(target)
+        publishing_child = target.parent == bundle_root
+        if not published and (target == bundle_root or publishing_child):
+            original_rename(winner_root, bundle_root)
+            published = True
+            raise FileExistsError(str(bundle_root))
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", racing_rename)
+    loaded = build_test_bundle(
+        source_dir, bundle_root, source_reference, selected_metadata
+    )
+    assert published
+    assert loaded.root == bundle_root
+    assert loaded.manifest_sha256 == winner.manifest_sha256
 
 
 def test_existing_bundle_must_match_requested_identity(

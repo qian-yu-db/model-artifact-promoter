@@ -299,14 +299,7 @@ def _manifest_from_inputs(
         package_version=package_version,
         promotion_id=compute_promotion_id(source, destination_model_name),
         created_at=created_at,
-        source={
-            "workspace_id": source.workspace_id,
-            "host": source.host,
-            "model_name": source.model_name,
-            "model_version": source.model_version,
-            "run_id": source.run_id,
-            "artifact_uri": source_artifact_uri,
-        },
+        source=_source_manifest_value(source, source_artifact_uri),
         destination={
             "model_name": destination_model_name,
             "experiment_name": destination_experiment_name,
@@ -314,6 +307,54 @@ def _manifest_from_inputs(
         metadata=metadata.to_dict(),
         files=files,
     )
+
+
+def _source_manifest_value(
+    source: SourceReference, source_artifact_uri: str
+) -> dict[str, object]:
+    return {
+        "workspace_id": source.workspace_id,
+        "host": source.host,
+        "model_name": source.model_name,
+        "model_version": source.model_version,
+        "run_id": source.run_id,
+        "artifact_uri": source_artifact_uri,
+    }
+
+
+def _assert_bundle_matches_inputs(
+    bundle: TransferBundle,
+    *,
+    source: SourceReference,
+    source_artifact_uri: str,
+    destination: Mapping[str, str],
+    metadata: SelectedMetadata,
+    package_version: str,
+    files: tuple[FileDigest, ...],
+    created_at: str | None,
+) -> None:
+    manifest = bundle.manifest
+    expected_source = _source_manifest_value(source, source_artifact_uri)
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION:
+        raise ValueError("existing bundle manifest schema does not match request")
+    if manifest.package_version != package_version:
+        raise ValueError("existing bundle package version does not match request")
+    if dict(manifest.destination) != dict(destination):
+        raise ValueError("existing bundle destination does not match request")
+    if manifest.promotion_id != compute_promotion_id(
+        source, destination["model_name"]
+    ):
+        raise ValueError("existing bundle promotion identity does not match request")
+    if manifest.source.get("artifact_uri") != source_artifact_uri:
+        raise ValueError("existing bundle source artifact URI does not match request")
+    if dict(manifest.source) != expected_source:
+        raise ValueError("existing bundle source identity does not match request")
+    if _deep_thaw(manifest.metadata) != metadata.to_dict():
+        raise ValueError("existing bundle metadata does not match request")
+    if manifest.files != files:
+        raise ValueError("existing bundle source artifacts do not match request")
+    if created_at is not None and manifest.created_at != created_at:
+        raise ValueError("existing bundle creation timestamp does not match request")
 
 
 def load_verified_bundle(bundle_root: Path) -> TransferBundle:
@@ -393,22 +434,27 @@ def create_bundle(
 ) -> TransferBundle:
     """Create a verified bundle or safely reuse matching verified content."""
     root = Path(bundle_root)
-    promotion_id = compute_promotion_id(source, destination_model_name)
     destination = {
         "model_name": destination_model_name,
         "experiment_name": destination_experiment_name,
     }
-    if root.exists() or root.is_symlink():
-        existing = load_verified_bundle(root)
-        if dict(existing.manifest.destination) != destination:
-            raise ValueError("existing bundle destination does not match request")
-        if existing.manifest.promotion_id != promotion_id:
-            raise ValueError("existing bundle promotion identity does not match request")
-        return existing
-
     source_path = Path(source_dir)
     files = _inventory_tree(source_path)
     _validate_mlmodel(source_path)
+    if root.exists() or root.is_symlink():
+        existing = load_verified_bundle(root)
+        _assert_bundle_matches_inputs(
+            existing,
+            source=source,
+            source_artifact_uri=source_artifact_uri,
+            destination=destination,
+            metadata=metadata,
+            package_version=package_version,
+            files=files,
+            created_at=created_at,
+        )
+        return existing
+
     timestamp = created_at if created_at is not None else datetime.now(timezone.utc).isoformat()
     manifest = _manifest_from_inputs(
         source=source,
@@ -425,7 +471,6 @@ def create_bundle(
 
     root.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{root.name}.", dir=root.parent))
-    root_created = False
     try:
         _copy_tree(source_path, staging / _MODEL_DIRECTORY_NAME, files)
         verify_tree(staging / _MODEL_DIRECTORY_NAME, files)
@@ -433,14 +478,24 @@ def create_bundle(
         staging.joinpath(_MANIFEST_DIGEST_FILENAME).write_text(
             manifest_sha256, encoding="ascii"
         )
-        root.mkdir()
-        root_created = True
-        for child in staging.iterdir():
-            child.rename(root / child.name)
-    except Exception:
-        if root_created and root.exists() and not any(root.iterdir()):
-            root.rmdir()
-        raise
+        load_verified_bundle(staging)
+        try:
+            staging.rename(root)
+        except OSError:
+            if not root.exists() and not root.is_symlink():
+                raise
+            winner = load_verified_bundle(root)
+            _assert_bundle_matches_inputs(
+                winner,
+                source=source,
+                source_artifact_uri=source_artifact_uri,
+                destination=destination,
+                metadata=metadata,
+                package_version=package_version,
+                files=files,
+                created_at=created_at,
+            )
+            return winner
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return load_verified_bundle(root)
