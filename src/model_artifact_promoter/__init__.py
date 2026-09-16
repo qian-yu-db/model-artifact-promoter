@@ -1,9 +1,25 @@
-from .connections import WorkspaceConnection
-from .preflight import PreflightContext, WorkspaceIdentity, run_preflight
+from model_artifact_promoter.connections import WorkspaceConnection
+from model_artifact_promoter.errors import (
+    PromotionError,
+    PromotionErrorCode,
+    PromotionPhase,
+)
+from model_artifact_promoter.models import (
+    MetadataSelection,
+    PromotionDisposition,
+    PromotionRequest,
+    PromotionResult,
+)
+from model_artifact_promoter.promotion import promote_model_version
 
 __all__ = [
-    "PreflightContext",
+    "MetadataSelection",
+    "PromotionDisposition",
+    "PromotionError",
+    "PromotionErrorCode",
+    "PromotionPhase",
+    "PromotionRequest",
+    "PromotionResult",
     "WorkspaceConnection",
-    "WorkspaceIdentity",
-    "run_preflight",
+    "promote_model_version",
 ]
