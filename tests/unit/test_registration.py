@@ -28,6 +28,9 @@ class Page(list):
         self.token = token
 
 
+CREATE_OWNER_PARAM = "model_artifact_promoter.registration_create_owner"
+
+
 def version(number, status, tags, description="Candidate"):
     return SimpleNamespace(
         version=number,
@@ -91,6 +94,33 @@ def configure_run_identity(client, bundle, *, attempt_id="attempt-1"):
     )
 
 
+def configure_owner_claim(client, bundle):
+    state = {
+        "params": {},
+        "tags": expected_version_tags(bundle),
+    }
+
+    def get_run(run_id):
+        return SimpleNamespace(
+            info=SimpleNamespace(run_id=run_id, status="FINISHED"),
+            data=SimpleNamespace(
+                params=dict(state["params"]),
+                tags=dict(state["tags"]),
+            ),
+        )
+
+    def log_param(run_id, key, value):
+        state["params"].setdefault(key, value)
+
+    def set_tag(run_id, key, value):
+        state["tags"][key] = value
+
+    client.get_run.side_effect = get_run
+    client.log_param.side_effect = log_param
+    client.set_tag.side_effect = set_tag
+    return state
+
+
 def corrupt_copy(bundle):
     copied = bundle.root.parent / "corrupt-registered-model"
     shutil.copytree(bundle.model_dir, copied)
@@ -102,6 +132,7 @@ def test_registration_polls_to_ready_and_verifies_artifact(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     client.create_model_version.return_value = version(
         "7", "PENDING_REGISTRATION", {}
     )
@@ -134,6 +165,7 @@ def test_timeout_contains_pending_identifiers(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     client.create_model_version.return_value = version(
         "7", "PENDING_REGISTRATION", {}
     )
@@ -159,6 +191,7 @@ def test_terminal_registration_failure_is_not_deleted(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     client.create_model_version.return_value = version(
         "7", "FAILED_REGISTRATION", {}
     )
@@ -254,6 +287,7 @@ def test_ambiguous_create_reconciles_without_second_version(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     client.create_model_version.side_effect = requests.ConnectionError("response lost")
     client.search_model_versions.side_effect = [
         [],
@@ -324,6 +358,7 @@ def test_ambiguous_create_without_visible_match_is_retryable(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     create_error = requests.ConnectionError("response lost")
     client.create_model_version.side_effect = create_error
     client.search_model_versions.side_effect = [[], []]
@@ -376,6 +411,7 @@ def test_same_attempt_never_creates_again_after_ambiguous_no_match(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    state = configure_owner_claim(client, bundle)
     client.search_model_versions.side_effect = [Page([]), Page([]), Page([])]
     client.create_model_version.side_effect = requests.ConnectionError("response lost")
 
@@ -387,12 +423,7 @@ def test_same_attempt_never_creates_again_after_ambiguous_no_match(
             connection=destination_connection,
         )
 
-    run_tags = expected_version_tags(bundle)
-    run_tags[TAG_REGISTRATION_CREATE_ISSUED] = "attempt-1"
-    client.get_run.return_value = SimpleNamespace(
-        info=SimpleNamespace(run_id="dst-run", status="FINISHED"),
-        data=SimpleNamespace(tags=run_tags),
-    )
+    assert state["params"][CREATE_OWNER_PARAM]
     with pytest.raises(PromotionError) as raised:
         register_and_verify(
             bundle=bundle,
@@ -432,6 +463,7 @@ def test_ready_observed_after_registration_deadline_is_rejected(
     bundle, promotion_request, destination_connection
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     request = replace(promotion_request, registration_timeout_seconds=1)
     client.create_model_version.return_value = version(
         "7", "PENDING_REGISTRATION", {}
@@ -469,6 +501,7 @@ def test_definite_create_failure_is_not_treated_as_ambiguous(
     bundle, promotion_request, destination_connection, status, expected_code
 ):
     client = destination_connection.mlflow_client
+    configure_owner_claim(client, bundle)
     error = mlflow_http_error(status)
     client.search_model_versions.return_value = Page([])
     client.create_model_version.side_effect = error
@@ -485,3 +518,128 @@ def test_definite_create_failure_is_not_treated_as_ambiguous(
     assert raised.value.retryable is False
     assert raised.value.cause is error
     assert client.search_model_versions.call_count == 1
+
+
+def test_transient_poll_read_never_sleeps_past_registration_deadline(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    request = replace(promotion_request, registration_timeout_seconds=1.2)
+    configure_owner_claim(client, bundle)
+    client.search_model_versions.return_value = Page([])
+    client.create_model_version.return_value = version(
+        "7", "PENDING_REGISTRATION", {}
+    )
+    client.get_model_version.side_effect = [
+        requests.ConnectionError("retry read"),
+        version("7", "READY", expected_version_tags(bundle)),
+    ]
+    now = 0.0
+    sleeps = []
+
+    def monotonic():
+        return now
+
+    def sleep(delay):
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=request,
+            connection=destination_connection,
+            monotonic=monotonic,
+            sleep=sleep,
+        )
+
+    assert raised.value.code is PromotionErrorCode.REGISTRATION_TIMEOUT
+    assert sleeps == [1.0, pytest.approx(0.2)]
+    assert client.get_model_version.call_count == 1
+
+
+def test_only_stored_create_owner_may_create_version(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    state = configure_owner_claim(client, bundle)
+    client.search_model_versions.return_value = Page([])
+
+    def competing_log_param(run_id, key, value):
+        state["params"][key] = "competing-owner"
+
+    client.log_param.side_effect = competing_log_param
+    client.create_model_version.side_effect = AssertionError(
+        "a losing owner must never create a model version"
+    )
+
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=promotion_request,
+            connection=destination_connection,
+        )
+
+    assert raised.value.code is PromotionErrorCode.REGISTRATION_FAILED
+    assert raised.value.retryable is True
+    assert state["params"][CREATE_OWNER_PARAM] == "competing-owner"
+    client.log_param.assert_called_once()
+    client.create_model_version.assert_not_called()
+
+
+def test_definite_create_failure_retains_owner_and_observability_marker(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    state = configure_owner_claim(client, bundle)
+    client.search_model_versions.return_value = Page([])
+    create_error = mlflow_http_error(403)
+    client.create_model_version.side_effect = create_error
+
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=promotion_request,
+            connection=destination_connection,
+        )
+
+    assert raised.value.code is PromotionErrorCode.PERMISSION_DENIED
+    assert raised.value.retryable is False
+    assert state["params"][CREATE_OWNER_PARAM]
+    assert state["tags"][TAG_REGISTRATION_CREATE_ISSUED] == "attempt-1"
+    client.delete_tag.assert_not_called()
+
+
+def test_ambiguous_owner_write_proceeds_only_when_reread_confirms_token(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    state = configure_owner_claim(client, bundle)
+    client.search_model_versions.return_value = Page([])
+
+    def ambiguous_log_param(run_id, key, value):
+        state["params"][key] = value
+        raise requests.ConnectionError("owner response lost")
+
+    client.log_param.side_effect = ambiguous_log_param
+    client.create_model_version.return_value = version(
+        "7", "FAILED_REGISTRATION", expected_version_tags(bundle)
+    )
+
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=promotion_request,
+            connection=destination_connection,
+        )
+
+    assert raised.value.code is PromotionErrorCode.REGISTRATION_FAILED
+    assert raised.value.retryable is False
+    assert state["params"][CREATE_OWNER_PARAM]
+    client.log_param.assert_called_once()
+    client.create_model_version.assert_called_once()

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import time
 from typing import Any, Callable
+import uuid
 
 from mlflow.artifacts import download_artifacts
 
@@ -29,6 +30,9 @@ from model_artifact_promoter.retry import call_with_retry, is_transient_exceptio
 
 
 _POLL_DELAY_SECONDS = 1.0
+REGISTRATION_CREATE_OWNER_PARAM = (
+    "model_artifact_promoter.registration_create_owner"
+)
 
 
 @dataclass(frozen=True)
@@ -355,19 +359,96 @@ def _mark_registration_create_issued(
         ) from error
 
 
-def _clear_registration_create_issued(
-    *, connection: WorkspaceConnection, run_id: str, sleep: Callable[[float], None]
-) -> None:
+def _owner_from_run(run: Any) -> str | None:
+    params = getattr(getattr(run, "data", None), "params", None)
+    if not isinstance(params, Mapping):
+        return None
+    value = params.get(REGISTRATION_CREATE_OWNER_PARAM)
+    return value if isinstance(value, str) and value else None
+
+
+def _claim_registration_create_owner(
+    *,
+    bundle: TransferBundle,
+    connection: WorkspaceConnection,
+    run_id: str,
+    model_name: str,
+    owner_token: str,
+    sleep: Callable[[float], None],
+) -> bool:
+    run = _read_run(
+        bundle=bundle,
+        connection=connection,
+        run_id=run_id,
+        model_name=model_name,
+        model_version=None,
+        sleep=sleep,
+    )
+    if _owner_from_run(run) is not None:
+        return False
+
+    claim_error: Exception | None = None
     try:
-        call_with_retry(
-            lambda: connection.mlflow_client.delete_tag(
-                run_id, TAG_REGISTRATION_CREATE_ISSUED
-            ),
-            sleep=sleep,
+        connection.mlflow_client.log_param(
+            run_id,
+            REGISTRATION_CREATE_OWNER_PARAM,
+            owner_token,
         )
-    except Exception:
-        # Failure to clear is safe: the retained marker prevents a duplicate create.
-        pass
+    except Exception as error:
+        claim_error = error
+
+    try:
+        stored_owner = _owner_from_run(
+            _read_run(
+                bundle=bundle,
+                connection=connection,
+                run_id=run_id,
+                model_name=model_name,
+                model_version=None,
+                sleep=sleep,
+            )
+        )
+    except PromotionError as reread_error:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.REGISTRATION_FAILED,
+            message="destination run registration create owner could not be verified",
+            retryable=True,
+            destination_run_id=run_id,
+            model_name=model_name,
+            cause=claim_error or reread_error,
+        ) from reread_error
+
+    if stored_owner == owner_token:
+        return True
+    if stored_owner is not None:
+        return False
+    if claim_error is not None:
+        status = _status_code(claim_error)
+        code = (
+            PromotionErrorCode.AUTHENTICATION_FAILED
+            if status == 401
+            else PromotionErrorCode.PERMISSION_DENIED
+            if status == 403
+            else PromotionErrorCode.REGISTRATION_FAILED
+        )
+        raise _error(
+            bundle=bundle,
+            code=code,
+            message="destination run registration create owner could not be recorded",
+            retryable=is_transient_exception(claim_error),
+            destination_run_id=run_id,
+            model_name=model_name,
+            cause=claim_error,
+        ) from claim_error
+    raise _error(
+        bundle=bundle,
+        code=PromotionErrorCode.REGISTRATION_FAILED,
+        message="destination run registration create owner was not persisted",
+        retryable=True,
+        destination_run_id=run_id,
+        model_name=model_name,
+    )
 
 
 def _verify_ready_version(
@@ -579,14 +660,20 @@ def _poll_and_verify(
         )
 
     while True:
-        if monotonic() > deadline:
+        if monotonic() >= deadline:
             raise_timeout()
         if current is None:
             try:
-                current = _read_version(
-                    connection, model_name, model_version, sleep=sleep
+                current = connection.mlflow_client.get_model_version(
+                    model_name, model_version
                 )
             except Exception as error:
+                if is_transient_exception(error):
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise_timeout()
+                    sleep(min(_POLL_DELAY_SECONDS, remaining))
+                    continue
                 raise _error(
                     bundle=bundle,
                     code=PromotionErrorCode.REGISTRATION_FAILED,
@@ -598,7 +685,7 @@ def _poll_and_verify(
                     cause=error,
                 ) from error
 
-        if monotonic() > deadline:
+        if monotonic() >= deadline:
             raise_timeout()
 
         status = str(getattr(current, "status", ""))
@@ -643,26 +730,10 @@ def resume_and_verify(
 ) -> RegisteredDestination:
     """Wait for and verify an already-created version; never create a version."""
     model_name = request.destination_model_name
-    try:
-        current = _read_version(
-            connection, model_name, str(model_version), sleep=sleep
-        )
-    except Exception as error:
-        raise _error(
-            bundle=bundle,
-            code=PromotionErrorCode.REGISTRATION_FAILED,
-            message="destination model version lookup failed",
-            retryable=is_transient_exception(error),
-            destination_run_id=expected_run_id,
-            model_name=model_name,
-            model_version=str(model_version),
-            cause=error,
-        ) from error
     tags = _version_tags(
         bundle,
         attempt_id=_attempt_id_for_resume(
             bundle=bundle,
-            current=current,
             connection=connection,
             expected_run_id=expected_run_id,
             request=request,
@@ -673,7 +744,7 @@ def resume_and_verify(
     )
     return _poll_and_verify(
         bundle=bundle,
-        initial=current,
+        initial=None,
         model_version=str(model_version),
         expected_run_id=expected_run_id,
         expected_tags=tags,
@@ -688,24 +759,12 @@ def resume_and_verify(
 def _attempt_id_for_resume(
     *,
     bundle: TransferBundle,
-    current: Any,
     connection: WorkspaceConnection,
     expected_run_id: str,
     request: PromotionRequest,
     model_version: str,
     sleep: Callable[[float], None],
 ) -> str:
-    if str(getattr(current, "run_id", "")) != expected_run_id:
-        raise _error(
-            bundle=bundle,
-            code=PromotionErrorCode.DESTINATION_CONFLICT,
-            message="destination model version points to a different run",
-            retryable=False,
-            destination_run_id=expected_run_id,
-            model_name=request.destination_model_name,
-            model_version=model_version,
-            phase=PromotionPhase.VERIFICATION,
-        )
     run = _read_run(
         bundle=bundle,
         connection=connection,
@@ -739,19 +798,6 @@ def _attempt_id_for_resume(
             bundle=bundle,
             code=PromotionErrorCode.DESTINATION_CONFLICT,
             message="destination promotion run provenance does not match the bundle",
-            retryable=False,
-            destination_run_id=expected_run_id,
-            model_name=request.destination_model_name,
-            model_version=model_version,
-            phase=PromotionPhase.VERIFICATION,
-        )
-    actual_tags = getattr(current, "tags", {}) or {}
-    version_attempt_id = actual_tags.get(TAG_ATTEMPT_ID)
-    if version_attempt_id is not None and version_attempt_id != attempt_id:
-        raise _error(
-            bundle=bundle,
-            code=PromotionErrorCode.DESTINATION_CONFLICT,
-            message="destination model version attempt identity conflicts with its run",
             retryable=False,
             destination_run_id=expected_run_id,
             model_name=request.destination_model_name,
@@ -849,6 +895,27 @@ def register_and_verify(
             model_name=model_name,
         )
 
+    owner_token = uuid.uuid4().hex
+    if not _claim_registration_create_owner(
+        bundle=bundle,
+        connection=connection,
+        run_id=destination_run.run_id,
+        model_name=model_name,
+        owner_token=owner_token,
+        sleep=sleep,
+    ):
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.REGISTRATION_FAILED,
+            message=(
+                "destination model version creation is owned by another "
+                "invocation and no matching version is visible"
+            ),
+            retryable=True,
+            destination_run_id=destination_run.run_id,
+            model_name=model_name,
+        )
+
     _mark_registration_create_issued(
         bundle=bundle,
         connection=connection,
@@ -869,11 +936,6 @@ def register_and_verify(
         )
     except Exception as create_error:
         if not is_transient_exception(create_error):
-            _clear_registration_create_issued(
-                connection=connection,
-                run_id=destination_run.run_id,
-                sleep=sleep,
-            )
             status = _status_code(create_error)
             code = (
                 PromotionErrorCode.AUTHENTICATION_FAILED
