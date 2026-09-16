@@ -1,4 +1,5 @@
 import shutil
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -8,12 +9,23 @@ import requests
 from model_artifact_promoter.destination import DestinationRun
 from model_artifact_promoter.errors import PromotionError, PromotionErrorCode
 from model_artifact_promoter.models import SourceReference
-from model_artifact_promoter.provenance import provenance_tags
+from model_artifact_promoter.provenance import (
+    TAG_ATTEMPT_ID,
+    TAG_REGISTRATION_CREATE_ISSUED,
+    provenance_tags,
+)
 from model_artifact_promoter.registration import (
     register_and_verify,
     resume_and_verify,
     verify_existing_ready_version,
 )
+from tests.unit.fakes import mlflow_http_error
+
+
+class Page(list):
+    def __init__(self, values, token=None):
+        super().__init__(values)
+        self.token = token
 
 
 def version(number, status, tags, description="Candidate"):
@@ -66,6 +78,16 @@ def configure_ready_version(client, bundle, version_number):
     )
     client.get_model_version_download_uri.return_value = (
         f"dbfs:/registered/{version_number}"
+    )
+    configure_run_identity(client, bundle)
+
+
+def configure_run_identity(client, bundle, *, attempt_id="attempt-1"):
+    tags = expected_version_tags(bundle)
+    tags[TAG_ATTEMPT_ID] = attempt_id
+    client.get_run.return_value = SimpleNamespace(
+        info=SimpleNamespace(run_id="dst-run", status="FINISHED"),
+        data=SimpleNamespace(tags=tags),
     )
 
 
@@ -160,6 +182,7 @@ def test_ready_version_repairs_mutable_metadata(
         version("7", "READY", expected_version_tags(bundle)),
     ]
     client.get_model_version_download_uri.return_value = "dbfs:/registered/7"
+    configure_run_identity(client, bundle)
     resume_and_verify(
         bundle=bundle,
         model_version="7",
@@ -180,6 +203,7 @@ def test_conflicting_ready_run_is_rejected(
     conflicting = version("7", "READY", expected_version_tags(bundle))
     conflicting.run_id = "another-run"
     destination_connection.mlflow_client.get_model_version.return_value = conflicting
+    configure_run_identity(destination_connection.mlflow_client, bundle)
     with pytest.raises(PromotionError) as raised:
         verify_existing_ready_version(
             bundle=bundle,
@@ -317,3 +341,147 @@ def test_ambiguous_create_without_visible_match_is_retryable(
     assert raised.value.resources.destination_run_id == "dst-run"
     assert raised.value.cause is create_error
     client.create_model_version.assert_called_once()
+
+
+def test_reconciliation_reads_every_model_version_page_before_create(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    match = version("107", "READY", expected_version_tags(bundle))
+    client.search_model_versions.side_effect = [
+        Page([version(str(index), "READY", {}) for index in range(100)], "next"),
+        Page([match]),
+    ]
+    client.create_model_version.side_effect = AssertionError(
+        "create must not run before every reconciliation page is inspected"
+    )
+    client.get_model_version_download_uri.return_value = "dbfs:/registered/107"
+    configure_run_identity(client, bundle)
+
+    result = register_and_verify(
+        bundle=bundle,
+        destination_run=fake_destination_run(),
+        request=promotion_request,
+        connection=destination_connection,
+        downloader=MagicMock(return_value=str(bundle.model_dir)),
+        sleep=lambda delay: None,
+    )
+
+    assert result.model_version == "107"
+    assert client.search_model_versions.call_args_list[1].kwargs["page_token"] == "next"
+    client.create_model_version.assert_not_called()
+
+
+def test_same_attempt_never_creates_again_after_ambiguous_no_match(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    client.search_model_versions.side_effect = [Page([]), Page([]), Page([])]
+    client.create_model_version.side_effect = requests.ConnectionError("response lost")
+
+    with pytest.raises(PromotionError):
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=promotion_request,
+            connection=destination_connection,
+        )
+
+    run_tags = expected_version_tags(bundle)
+    run_tags[TAG_REGISTRATION_CREATE_ISSUED] = "attempt-1"
+    client.get_run.return_value = SimpleNamespace(
+        info=SimpleNamespace(run_id="dst-run", status="FINISHED"),
+        data=SimpleNamespace(tags=run_tags),
+    )
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=promotion_request,
+            connection=destination_connection,
+        )
+
+    assert raised.value.retryable is True
+    client.create_model_version.assert_called_once()
+
+
+def test_resume_rejects_model_version_attempt_conflicting_with_run(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    conflicting_tags = expected_version_tags(bundle)
+    conflicting_tags[TAG_ATTEMPT_ID] = "other-attempt"
+    client.get_model_version.return_value = version("7", "READY", conflicting_tags)
+    configure_run_identity(client, bundle)
+
+    with pytest.raises(PromotionError) as raised:
+        resume_and_verify(
+            bundle=bundle,
+            model_version="7",
+            expected_run_id="dst-run",
+            request=promotion_request,
+            connection=destination_connection,
+            downloader=MagicMock(return_value=str(bundle.model_dir)),
+        )
+
+    assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
+    client.set_model_version_tag.assert_not_called()
+
+
+def test_ready_observed_after_registration_deadline_is_rejected(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    request = replace(promotion_request, registration_timeout_seconds=1)
+    client.create_model_version.return_value = version(
+        "7", "PENDING_REGISTRATION", {}
+    )
+    client.get_model_version.return_value = version(
+        "7", "READY", expected_version_tags(bundle)
+    )
+    client.get_model_version_download_uri.return_value = "dbfs:/registered/7"
+    clock = iter([0.0, 0.0, 0.0, 0.5, 0.5, 1.1])
+
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=request,
+            connection=destination_connection,
+            downloader=MagicMock(return_value=str(bundle.model_dir)),
+            monotonic=lambda: next(clock),
+            sleep=lambda delay: None,
+        )
+
+    assert raised.value.code is PromotionErrorCode.REGISTRATION_TIMEOUT
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_code"),
+    [
+        (401, PromotionErrorCode.AUTHENTICATION_FAILED),
+        (403, PromotionErrorCode.PERMISSION_DENIED),
+        (404, PromotionErrorCode.REGISTRATION_FAILED),
+        (400, PromotionErrorCode.REGISTRATION_FAILED),
+    ],
+)
+def test_definite_create_failure_is_not_treated_as_ambiguous(
+    bundle, promotion_request, destination_connection, status, expected_code
+):
+    client = destination_connection.mlflow_client
+    error = mlflow_http_error(status)
+    client.search_model_versions.return_value = Page([])
+    client.create_model_version.side_effect = error
+
+    with pytest.raises(PromotionError) as raised:
+        register_and_verify(
+            bundle=bundle,
+            destination_run=fake_destination_run(),
+            request=promotion_request,
+            connection=destination_connection,
+        )
+
+    assert raised.value.code is expected_code
+    assert raised.value.retryable is False
+    assert raised.value.cause is error
+    assert client.search_model_versions.call_count == 1

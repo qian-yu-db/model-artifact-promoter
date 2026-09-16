@@ -20,6 +20,7 @@ TAG_MANIFEST_SHA256 = f"{TAG_PREFIX}manifest_sha256"
 TAG_MANIFEST_SCHEMA_VERSION = f"{TAG_PREFIX}manifest_schema_version"
 TAG_PROMOTION_TIMESTAMP = f"{TAG_PREFIX}promotion_timestamp"
 TAG_TRANSFER_STATE = f"{TAG_PREFIX}transfer_state"
+TAG_REGISTRATION_CREATE_ISSUED = f"{TAG_PREFIX}registration_create_issued"
 TAG_PACKAGE_VERSION = f"{TAG_PREFIX}package_version"
 
 

@@ -20,7 +20,11 @@ from model_artifact_promoter.errors import (
 )
 from model_artifact_promoter.manifest import TransferBundle, verify_tree
 from model_artifact_promoter.models import PromotionRequest, SourceReference
-from model_artifact_promoter.provenance import TAG_ATTEMPT_ID, provenance_tags
+from model_artifact_promoter.provenance import (
+    TAG_ATTEMPT_ID,
+    TAG_REGISTRATION_CREATE_ISSUED,
+    provenance_tags,
+)
 from model_artifact_promoter.retry import call_with_retry, is_transient_exception
 
 
@@ -139,6 +143,19 @@ def _filter_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+def _status_code(error: Exception) -> int | None:
+    getter = getattr(error, "get_http_status_code", None)
+    if callable(getter):
+        value = getter()
+        return value if isinstance(value, int) else None
+    value = getattr(error, "status_code", None)
+    if isinstance(value, int):
+        return value
+    response = getattr(error, "response", None)
+    value = getattr(response, "status_code", None)
+    return value if isinstance(value, int) else None
+
+
 def _matches_provenance(
     model_version: Any,
     *,
@@ -163,13 +180,22 @@ def _search_exact_versions(
     sleep: Callable[[float], None],
 ) -> list[Any]:
     try:
-        versions = call_with_retry(
-            lambda: connection.mlflow_client.search_model_versions(
-                filter_string=f"name = '{_filter_value(model_name)}'",
-                max_results=100,
-            ),
-            sleep=sleep,
-        )
+        versions: list[Any] = []
+        page_token: str | None = None
+        while True:
+            page = call_with_retry(
+                lambda page_token=page_token: connection.mlflow_client.search_model_versions(
+                    filter_string=f"name = '{_filter_value(model_name)}'",
+                    max_results=100,
+                    page_token=page_token,
+                ),
+                sleep=sleep,
+            )
+            versions.extend(page)
+            next_token = getattr(page, "token", None)
+            page_token = next_token if isinstance(next_token, str) else None
+            if not page_token:
+                break
     except Exception as error:
         raise _error(
             bundle=bundle,
@@ -237,6 +263,113 @@ def _read_version(
     )
 
 
+def _read_run(
+    *,
+    bundle: TransferBundle,
+    connection: WorkspaceConnection,
+    run_id: str,
+    model_name: str,
+    model_version: str | None,
+    sleep: Callable[[float], None],
+) -> Any:
+    try:
+        return call_with_retry(
+            lambda: connection.mlflow_client.get_run(run_id),
+            sleep=sleep,
+        )
+    except Exception as error:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.REGISTRATION_FAILED,
+            message="destination promotion run could not be read",
+            retryable=is_transient_exception(error),
+            destination_run_id=run_id,
+            model_name=model_name,
+            model_version=model_version,
+            cause=error,
+        ) from error
+
+
+def _registration_create_was_issued(
+    *,
+    bundle: TransferBundle,
+    connection: WorkspaceConnection,
+    run_id: str,
+    model_name: str,
+    attempt_id: str,
+    sleep: Callable[[float], None],
+) -> bool:
+    run = _read_run(
+        bundle=bundle,
+        connection=connection,
+        run_id=run_id,
+        model_name=model_name,
+        model_version=None,
+        sleep=sleep,
+    )
+    tags = getattr(getattr(run, "data", None), "tags", None)
+    if not isinstance(tags, Mapping):
+        return False
+    issued_for = tags.get(TAG_REGISTRATION_CREATE_ISSUED)
+    if issued_for is None:
+        return False
+    if issued_for != attempt_id:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination run has conflicting registration create state",
+            retryable=False,
+            destination_run_id=run_id,
+            model_name=model_name,
+        )
+    return True
+
+
+def _mark_registration_create_issued(
+    *,
+    bundle: TransferBundle,
+    connection: WorkspaceConnection,
+    run_id: str,
+    model_name: str,
+    attempt_id: str,
+    sleep: Callable[[float], None],
+) -> None:
+    try:
+        call_with_retry(
+            lambda: connection.mlflow_client.set_tag(
+                run_id,
+                TAG_REGISTRATION_CREATE_ISSUED,
+                attempt_id,
+            ),
+            sleep=sleep,
+        )
+    except Exception as error:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.REGISTRATION_FAILED,
+            message="destination run registration create state could not be recorded",
+            retryable=is_transient_exception(error),
+            destination_run_id=run_id,
+            model_name=model_name,
+            cause=error,
+        ) from error
+
+
+def _clear_registration_create_issued(
+    *, connection: WorkspaceConnection, run_id: str, sleep: Callable[[float], None]
+) -> None:
+    try:
+        call_with_retry(
+            lambda: connection.mlflow_client.delete_tag(
+                run_id, TAG_REGISTRATION_CREATE_ISSUED
+            ),
+            sleep=sleep,
+        )
+    except Exception:
+        # Failure to clear is safe: the retained marker prevents a duplicate create.
+        pass
+
+
 def _verify_ready_version(
     *,
     bundle: TransferBundle,
@@ -266,6 +399,26 @@ def _verify_ready_version(
     actual_tags = getattr(current, "tags", None)
     if not isinstance(actual_tags, Mapping):
         actual_tags = {}
+    attempt_id = expected_tags[TAG_ATTEMPT_ID]
+    immutable_provenance = _provenance_tags(
+        bundle,
+        attempt_id=attempt_id,
+        forced=request.force_new_version,
+    )
+    if any(
+        key in actual_tags and actual_tags.get(key) != value
+        for key, value in immutable_provenance.items()
+    ):
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination model version provenance conflicts with the bundle",
+            retryable=False,
+            destination_run_id=expected_run_id,
+            model_name=model_name,
+            model_version=model_version,
+            phase=PromotionPhase.VERIFICATION,
+        )
     repaired = False
     try:
         for key, value in sorted(expected_tags.items()):
@@ -411,8 +564,23 @@ def _poll_and_verify(
 ) -> RegisteredDestination:
     model_name = request.destination_model_name
     started = monotonic()
+    deadline = started + request.registration_timeout_seconds
     current = initial
+
+    def raise_timeout() -> None:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.REGISTRATION_TIMEOUT,
+            message="destination model version registration timed out",
+            retryable=True,
+            destination_run_id=expected_run_id,
+            model_name=model_name,
+            model_version=model_version,
+        )
+
     while True:
+        if monotonic() > deadline:
+            raise_timeout()
         if current is None:
             try:
                 current = _read_version(
@@ -429,6 +597,9 @@ def _poll_and_verify(
                     model_version=model_version,
                     cause=error,
                 ) from error
+
+        if monotonic() > deadline:
+            raise_timeout()
 
         status = str(getattr(current, "status", ""))
         if status == "READY":
@@ -452,17 +623,10 @@ def _poll_and_verify(
                 model_name=model_name,
                 model_version=model_version,
             )
-        if monotonic() - started > request.registration_timeout_seconds:
-            raise _error(
-                bundle=bundle,
-                code=PromotionErrorCode.REGISTRATION_TIMEOUT,
-                message="destination model version registration timed out",
-                retryable=True,
-                destination_run_id=expected_run_id,
-                model_name=model_name,
-                model_version=model_version,
-            )
-        sleep(_POLL_DELAY_SECONDS)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise_timeout()
+        sleep(min(_POLL_DELAY_SECONDS, remaining))
         current = None
 
 
@@ -497,9 +661,13 @@ def resume_and_verify(
     tags = _version_tags(
         bundle,
         attempt_id=_attempt_id_for_resume(
+            bundle=bundle,
             current=current,
             connection=connection,
             expected_run_id=expected_run_id,
+            request=request,
+            model_version=str(model_version),
+            sleep=sleep,
         ),
         forced=request.force_new_version,
     )
@@ -519,20 +687,78 @@ def resume_and_verify(
 
 def _attempt_id_for_resume(
     *,
+    bundle: TransferBundle,
     current: Any,
     connection: WorkspaceConnection,
     expected_run_id: str,
+    request: PromotionRequest,
+    model_version: str,
+    sleep: Callable[[float], None],
 ) -> str:
+    if str(getattr(current, "run_id", "")) != expected_run_id:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination model version points to a different run",
+            retryable=False,
+            destination_run_id=expected_run_id,
+            model_name=request.destination_model_name,
+            model_version=model_version,
+            phase=PromotionPhase.VERIFICATION,
+        )
+    run = _read_run(
+        bundle=bundle,
+        connection=connection,
+        run_id=expected_run_id,
+        model_name=request.destination_model_name,
+        model_version=model_version,
+        sleep=sleep,
+    )
+    run_tags = getattr(getattr(run, "data", None), "tags", None)
+    if not isinstance(run_tags, Mapping):
+        run_tags = {}
+    attempt_id = run_tags.get(TAG_ATTEMPT_ID)
+    if not isinstance(attempt_id, str) or not attempt_id:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination promotion run has no attempt identity",
+            retryable=False,
+            destination_run_id=expected_run_id,
+            model_name=request.destination_model_name,
+            model_version=model_version,
+            phase=PromotionPhase.VERIFICATION,
+        )
+    expected_run_tags = _provenance_tags(
+        bundle,
+        attempt_id=attempt_id,
+        forced=request.force_new_version,
+    )
+    if any(run_tags.get(key) != value for key, value in expected_run_tags.items()):
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination promotion run provenance does not match the bundle",
+            retryable=False,
+            destination_run_id=expected_run_id,
+            model_name=request.destination_model_name,
+            model_version=model_version,
+            phase=PromotionPhase.VERIFICATION,
+        )
     actual_tags = getattr(current, "tags", {}) or {}
-    attempt_id = actual_tags.get(TAG_ATTEMPT_ID)
-    if isinstance(attempt_id, str) and attempt_id:
-        return attempt_id
-    try:
-        run = connection.mlflow_client.get_run(expected_run_id)
-        attempt_id = run.data.tags.get(TAG_ATTEMPT_ID)
-    except Exception:
-        attempt_id = None
-    return attempt_id if isinstance(attempt_id, str) and attempt_id else "attempt-1"
+    version_attempt_id = actual_tags.get(TAG_ATTEMPT_ID)
+    if version_attempt_id is not None and version_attempt_id != attempt_id:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination model version attempt identity conflicts with its run",
+            retryable=False,
+            destination_run_id=expected_run_id,
+            model_name=request.destination_model_name,
+            model_version=model_version,
+            phase=PromotionPhase.VERIFICATION,
+        )
+    return attempt_id
 
 
 def verify_existing_ready_version(
@@ -603,6 +829,35 @@ def register_and_verify(
             monotonic=monotonic,
         )
 
+    if _registration_create_was_issued(
+        bundle=bundle,
+        connection=connection,
+        run_id=destination_run.run_id,
+        model_name=model_name,
+        attempt_id=destination_run.attempt_id,
+        sleep=sleep,
+    ):
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.REGISTRATION_FAILED,
+            message=(
+                "destination model version creation was already issued for "
+                "this attempt and no matching version is visible"
+            ),
+            retryable=True,
+            destination_run_id=destination_run.run_id,
+            model_name=model_name,
+        )
+
+    _mark_registration_create_issued(
+        bundle=bundle,
+        connection=connection,
+        run_id=destination_run.run_id,
+        model_name=model_name,
+        attempt_id=destination_run.attempt_id,
+        sleep=sleep,
+    )
+
     try:
         created = connection.mlflow_client.create_model_version(
             name=model_name,
@@ -613,6 +868,29 @@ def register_and_verify(
             await_creation_for=0,
         )
     except Exception as create_error:
+        if not is_transient_exception(create_error):
+            _clear_registration_create_issued(
+                connection=connection,
+                run_id=destination_run.run_id,
+                sleep=sleep,
+            )
+            status = _status_code(create_error)
+            code = (
+                PromotionErrorCode.AUTHENTICATION_FAILED
+                if status == 401
+                else PromotionErrorCode.PERMISSION_DENIED
+                if status == 403
+                else PromotionErrorCode.REGISTRATION_FAILED
+            )
+            raise _error(
+                bundle=bundle,
+                code=code,
+                message="destination model version creation failed",
+                retryable=False,
+                destination_run_id=destination_run.run_id,
+                model_name=model_name,
+                cause=create_error,
+            ) from create_error
         created = _one_reconciled_version(
             bundle=bundle,
             connection=connection,
