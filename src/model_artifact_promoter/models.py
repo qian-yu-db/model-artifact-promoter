@@ -1,6 +1,10 @@
 from dataclasses import dataclass, field
 from enum import Enum
+import math
+from numbers import Real
 from pathlib import Path
+
+from model_artifact_promoter.filters import mlflow_filter_literal
 
 
 class MetadataMode(str, Enum):
@@ -50,6 +54,7 @@ def _uc_name(value: str, field_name: str) -> str:
     parts = value.split(".")
     if len(parts) != 3 or any(not part.strip() for part in parts):
         raise ValueError(f"{field_name} must be catalog.schema.model")
+    mlflow_filter_literal(value)
     return value
 
 
@@ -76,8 +81,17 @@ class PromotionRequest:
             raise ValueError("destination_experiment_name must be absolute")
         if self.expected_source_run_id is not None and not self.expected_source_run_id.strip():
             raise ValueError("expected_source_run_id must be non-empty when supplied")
-        if self.registration_timeout_seconds <= 0:
-            raise ValueError("registration_timeout_seconds must be positive")
+        timeout = self.registration_timeout_seconds
+        valid_timeout = not isinstance(timeout, bool) and isinstance(timeout, Real)
+        if valid_timeout:
+            try:
+                valid_timeout = math.isfinite(timeout) and timeout > 0
+            except (OverflowError, TypeError, ValueError):
+                valid_timeout = False
+        if not valid_timeout:
+            raise ValueError(
+                "registration_timeout_seconds must be a finite positive real number"
+            )
         object.__setattr__(self, "source_model_version", version)
         object.__setattr__(self, "source_model_name", _uc_name(self.source_model_name, "source_model_name"))
         object.__setattr__(self, "destination_model_name", _uc_name(self.destination_model_name, "destination_model_name"))

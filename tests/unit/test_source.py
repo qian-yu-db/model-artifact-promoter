@@ -49,7 +49,12 @@ def test_resolve_uses_exact_version_and_run(
         "dbfs:/logged/model"
     )
 
-    resolved = resolve_source(promotion_request, source_connection, source_identity)
+    resolved = resolve_source(
+        promotion_request,
+        source_connection,
+        source_identity,
+        sleep=lambda delay: None,
+    )
 
     assert resolved.reference.run_id == "run-5"
     assert resolved.artifact_uri == "dbfs:/logged/model"
@@ -153,3 +158,26 @@ def test_transient_download_is_retried(tmp_path, resolved_source, source_connect
     )
 
     assert result == downloaded
+
+
+def test_transient_source_read_is_retried(
+    promotion_request, source_connection, source_identity
+):
+    client = source_connection.mlflow_client
+    client.get_model_version.side_effect = [
+        requests.ConnectionError("temporary model-version read failure"),
+        SimpleNamespace(run_id="run-5", description="Candidate", tags={}),
+    ]
+    client.get_registered_model.return_value = SimpleNamespace(description="Churn")
+    client.get_run.return_value = fake_run("run-5")
+    client.get_model_version_download_uri.return_value = "dbfs:/logged/model"
+
+    resolved = resolve_source(
+        promotion_request,
+        source_connection,
+        source_identity,
+        sleep=lambda delay: None,
+    )
+
+    assert resolved.reference.run_id == "run-5"
+    assert client.get_model_version.call_count == 2

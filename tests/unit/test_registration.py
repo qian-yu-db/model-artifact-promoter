@@ -1,16 +1,20 @@
 import shutil
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 import requests
 
 from model_artifact_promoter.destination import DestinationRun
 from model_artifact_promoter.errors import PromotionError, PromotionErrorCode
+from model_artifact_promoter.manifest import create_bundle
+from model_artifact_promoter.metadata import SelectedMetadata
 from model_artifact_promoter.models import SourceReference
 from model_artifact_promoter.provenance import (
     TAG_ATTEMPT_ID,
+    TAG_ATTEMPT_KIND,
     TAG_REGISTRATION_CREATE_ISSUED,
     provenance_tags,
 )
@@ -52,7 +56,7 @@ def source_from_bundle(bundle):
     )
 
 
-def expected_version_tags(bundle):
+def expected_provenance_tags(bundle, *, forced=False):
     return provenance_tags(
         source=source_from_bundle(bundle),
         promotion_id=bundle.manifest.promotion_id,
@@ -61,8 +65,14 @@ def expected_version_tags(bundle):
         manifest_schema_version=bundle.manifest.schema_version,
         package_version=bundle.manifest.package_version,
         promotion_timestamp=bundle.manifest.created_at,
-        forced=False,
+        forced=forced,
     )
+
+
+def expected_version_tags(bundle, *, forced=False):
+    tags = dict(bundle.manifest.metadata["model_version_tags"])
+    tags.update(expected_provenance_tags(bundle, forced=forced))
+    return tags
 
 
 def fake_destination_run():
@@ -85,8 +95,8 @@ def configure_ready_version(client, bundle, version_number):
     configure_run_identity(client, bundle)
 
 
-def configure_run_identity(client, bundle, *, attempt_id="attempt-1"):
-    tags = expected_version_tags(bundle)
+def configure_run_identity(client, bundle, *, attempt_id="attempt-1", forced=False):
+    tags = expected_provenance_tags(bundle, forced=forced)
     tags[TAG_ATTEMPT_ID] = attempt_id
     client.get_run.return_value = SimpleNamespace(
         info=SimpleNamespace(run_id="dst-run", status="FINISHED"),
@@ -109,10 +119,10 @@ def configure_owner_claim(client, bundle):
             ),
         )
 
-    def log_param(run_id, key, value):
+    def log_param(run_id, key, value, *, synchronous=None):
         state["params"].setdefault(key, value)
 
-    def set_tag(run_id, key, value):
+    def set_tag(run_id, key, value, *, synchronous=None):
         state["tags"][key] = value
 
     client.get_run.side_effect = get_run
@@ -157,7 +167,17 @@ def test_registration_polls_to_ready_and_verifies_artifact(
     assert client.create_model_version.call_args.kwargs["await_creation_for"] == 0
     downloader.assert_called_once_with(
         artifact_uri="dbfs:/registered/7",
+        dst_path=ANY,
         tracking_uri=client.tracking_uri,
+    )
+    client.log_param.assert_called_once_with(
+        "dst-run", CREATE_OWNER_PARAM, ANY, synchronous=True
+    )
+    client.set_tag.assert_called_once_with(
+        "dst-run",
+        TAG_REGISTRATION_CREATE_ISSUED,
+        "attempt-1",
+        synchronous=True,
     )
 
 
@@ -230,6 +250,78 @@ def test_ready_version_repairs_mutable_metadata(
     client.update_model_version.assert_called_once()
 
 
+def test_ready_version_repairs_and_rereads_caller_selected_model_version_tag(
+    bundle, promotion_request, destination_connection
+):
+    metadata = SelectedMetadata(
+        params={},
+        metrics={},
+        run_tags={},
+        model_version_tags={"change_ticket": "CHG-7"},
+        registered_model_description="Churn model",
+        model_version_description="Candidate",
+    )
+    tagged_bundle = create_bundle(
+        source_dir=bundle.model_dir,
+        bundle_root=bundle.root.parent / "tagged-bundle",
+        source=source_from_bundle(bundle),
+        source_artifact_uri=str(bundle.manifest.source["artifact_uri"]),
+        destination_model_name=str(bundle.manifest.destination["model_name"]),
+        destination_experiment_name=str(
+            bundle.manifest.destination["experiment_name"]
+        ),
+        metadata=metadata,
+        package_version=bundle.manifest.package_version,
+        created_at=bundle.manifest.created_at,
+    )
+    client = destination_connection.mlflow_client
+    missing_user_tag = expected_provenance_tags(tagged_bundle)
+    client.get_model_version.side_effect = [
+        version("7", "READY", missing_user_tag),
+        version("7", "READY", expected_version_tags(tagged_bundle)),
+    ]
+    client.get_model_version_download_uri.return_value = "dbfs:/registered/7"
+    configure_run_identity(client, tagged_bundle)
+
+    resume_and_verify(
+        bundle=tagged_bundle,
+        model_version="7",
+        expected_run_id="dst-run",
+        request=promotion_request,
+        connection=destination_connection,
+        downloader=MagicMock(return_value=str(tagged_bundle.model_dir)),
+    )
+
+    client.set_model_version_tag.assert_any_call(
+        name="prod.ml.churn",
+        version="7",
+        key="change_ticket",
+        value="CHG-7",
+    )
+    assert client.get_model_version.call_count == 2
+
+
+def test_resume_uses_stored_forced_attempt_kind_not_current_request_flag(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    forced_tags = expected_version_tags(bundle, forced=True)
+    client.get_model_version.return_value = version("7", "READY", forced_tags)
+    client.get_model_version_download_uri.return_value = "dbfs:/registered/7"
+    configure_run_identity(client, bundle, forced=True)
+
+    result = resume_and_verify(
+        bundle=bundle,
+        model_version="7",
+        expected_run_id="dst-run",
+        request=promotion_request,
+        connection=destination_connection,
+        downloader=MagicMock(return_value=str(bundle.model_dir)),
+    )
+
+    assert result.model_version == "7"
+
+
 def test_conflicting_ready_run_is_rejected(
     bundle, promotion_request, destination_connection
 ):
@@ -264,6 +356,31 @@ def test_registered_artifact_corruption_is_rejected(
             downloader=MagicMock(return_value=str(corrupt_copy(bundle))),
         )
     assert raised.value.code is PromotionErrorCode.CHECKSUM_MISMATCH
+
+
+def test_registered_artifact_download_uses_and_removes_owned_directory(
+    bundle, promotion_request, destination_connection
+):
+    client = destination_connection.mlflow_client
+    configure_ready_version(client, bundle, version_number="7")
+    observed = {}
+
+    def downloader(*, artifact_uri, dst_path, tracking_uri):
+        observed["root"] = Path(dst_path)
+        copied = Path(dst_path) / "model"
+        shutil.copytree(bundle.model_dir, copied)
+        return str(copied)
+
+    resume_and_verify(
+        bundle=bundle,
+        model_version="7",
+        expected_run_id="dst-run",
+        request=promotion_request,
+        connection=destination_connection,
+        downloader=downloader,
+    )
+
+    assert not observed["root"].exists()
 
 
 def test_resume_never_creates_another_version(
@@ -567,7 +684,7 @@ def test_only_stored_create_owner_may_create_version(
     state = configure_owner_claim(client, bundle)
     client.search_model_versions.return_value = Page([])
 
-    def competing_log_param(run_id, key, value):
+    def competing_log_param(run_id, key, value, *, synchronous=None):
         state["params"][key] = "competing-owner"
 
     client.log_param.side_effect = competing_log_param
@@ -621,7 +738,7 @@ def test_ambiguous_owner_write_proceeds_only_when_reread_confirms_token(
     state = configure_owner_claim(client, bundle)
     client.search_model_versions.return_value = Page([])
 
-    def ambiguous_log_param(run_id, key, value):
+    def ambiguous_log_param(run_id, key, value, *, synchronous=None):
         state["params"][key] = value
         raise requests.ConnectionError("owner response lost")
 

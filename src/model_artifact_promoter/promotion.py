@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import sys
 import tempfile
 import uuid
 
@@ -117,6 +118,91 @@ def _structured_error(
         resources=resources,
         cause=cause,
     )
+
+
+def _known_or_existing(existing: object | None, known: object | None) -> object | None:
+    return existing if existing is not None else known
+
+
+def _enrich_error_resources(
+    error: PromotionError,
+    *,
+    request: PromotionRequest,
+    preflight: PreflightContext | None,
+    resolved: ResolvedSource | None,
+    retained_transfer_dir: Path | None,
+    destination_run_id: str | None,
+    destination_model_version: str | None,
+) -> None:
+    """Add orchestrator-known IDs while preserving component-specific IDs."""
+    known = _resources(
+        request,
+        preflight=preflight,
+        resolved=resolved,
+        retained_transfer_dir=retained_transfer_dir,
+        destination_run_id=destination_run_id,
+        destination_model_version=destination_model_version,
+    )
+    existing = error.resources
+    error.resources = PartialResources(
+        source_workspace_id=_known_or_existing(
+            existing.source_workspace_id, known.source_workspace_id
+        ),
+        source_model_name=_known_or_existing(
+            existing.source_model_name, known.source_model_name
+        ),
+        source_model_version=_known_or_existing(
+            existing.source_model_version, known.source_model_version
+        ),
+        source_run_id=_known_or_existing(existing.source_run_id, known.source_run_id),
+        destination_workspace_id=_known_or_existing(
+            existing.destination_workspace_id, known.destination_workspace_id
+        ),
+        destination_experiment_id=_known_or_existing(
+            existing.destination_experiment_id, known.destination_experiment_id
+        ),
+        destination_run_id=_known_or_existing(
+            existing.destination_run_id, known.destination_run_id
+        ),
+        destination_model_name=_known_or_existing(
+            existing.destination_model_name, known.destination_model_name
+        ),
+        destination_model_version=_known_or_existing(
+            existing.destination_model_version, known.destination_model_version
+        ),
+        # Component bundles are ephemeral unless the caller configured retention.
+        transfer_dir=retained_transfer_dir,
+    )
+
+
+def _assert_reconciled_run_identity(
+    *,
+    run: DestinationRun,
+    decision: ReconciliationDecision,
+    expected_experiment_id: str,
+    destination_model_name: str,
+) -> None:
+    actual_kind = "forced" if run.forced else "normal"
+    if (
+        run.experiment_id != expected_experiment_id
+        or (decision.attempt_id is not None and run.attempt_id != decision.attempt_id)
+        or (
+            decision.attempt_kind is not None
+            and actual_kind != decision.attempt_kind
+        )
+    ):
+        raise PromotionError(
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            phase=PromotionPhase.VERIFICATION,
+            message="destination promotion run identity conflicts with reconciliation",
+            retryable=False,
+            resources=PartialResources(
+                destination_experiment_id=run.experiment_id,
+                destination_run_id=run.run_id,
+                destination_model_name=destination_model_name,
+                destination_model_version=decision.model_version,
+            ),
+        )
 
 
 def _decision_has_identity(decision: ReconciliationDecision) -> bool:
@@ -396,6 +482,17 @@ def promote_model_version(
             destination_model_version = _require_decision_value(
                 decision.model_version, "model version"
             )
+            destination_run = verify_destination_run(
+                bundle=bundle,
+                connection=destination,
+                run_id=destination_run_id,
+            )
+            _assert_reconciled_run_identity(
+                run=destination_run,
+                decision=decision,
+                expected_experiment_id=preflight.destination_experiment_id,
+                destination_model_name=request.destination_model_name,
+            )
             registered = verify_existing_ready_version(
                 bundle=bundle,
                 model_version=destination_model_version,
@@ -408,6 +505,17 @@ def promote_model_version(
             destination_run_id = _require_decision_value(decision.run_id, "run ID")
             destination_model_version = _require_decision_value(
                 decision.model_version, "model version"
+            )
+            destination_run = verify_destination_run(
+                bundle=bundle,
+                connection=destination,
+                run_id=destination_run_id,
+            )
+            _assert_reconciled_run_identity(
+                run=destination_run,
+                decision=decision,
+                expected_experiment_id=preflight.destination_experiment_id,
+                destination_model_name=request.destination_model_name,
             )
             registered = resume_and_verify(
                 bundle=bundle,
@@ -428,6 +536,12 @@ def promote_model_version(
                     bundle=bundle,
                     connection=destination,
                     run_id=destination_run_id,
+                )
+                _assert_reconciled_run_identity(
+                    run=destination_run,
+                    decision=decision,
+                    expected_experiment_id=preflight.destination_experiment_id,
+                    destination_model_name=request.destination_model_name,
                 )
             elif decision.action is ReconciliationAction.START_NEW:
                 finalize_stale_running_runs(destination, decision.stale_run_ids)
@@ -482,6 +596,15 @@ def promote_model_version(
             decision=decision,
         )
     except PromotionError as error:
+        _enrich_error_resources(
+            error,
+            request=request,
+            preflight=preflight,
+            resolved=resolved,
+            retained_transfer_dir=retained_transfer_dir,
+            destination_run_id=destination_run_id,
+            destination_model_version=destination_model_version,
+        )
         _LOGGER.error(
             "promotion failed code=%s phase=%s retryable=%s",
             error.code.value,
@@ -513,4 +636,34 @@ def promote_model_version(
         raise wrapped from error
     finally:
         if implicit_directory is not None:
-            implicit_directory.cleanup()
+            preserving_error = sys.exc_info()[0] is not None
+            try:
+                implicit_directory.cleanup()
+            except Exception as cleanup_error:
+                if preserving_error:
+                    _LOGGER.warning(
+                        "implicit transfer directory cleanup failed while preserving "
+                        "the active promotion error"
+                    )
+                else:
+                    cleanup_failure = _structured_error(
+                        code=PromotionErrorCode.UNEXPECTED_ERROR,
+                        phase=PromotionPhase.BUNDLE_BUILD,
+                        message="implicit transfer directory cleanup failed",
+                        resources=_resources(
+                            request,
+                            preflight=preflight,
+                            resolved=resolved,
+                            retained_transfer_dir=None,
+                            destination_run_id=destination_run_id,
+                            destination_model_version=destination_model_version,
+                        ),
+                        cause=cleanup_error,
+                    )
+                    _LOGGER.error(
+                        "promotion failed code=%s phase=%s retryable=%s",
+                        cleanup_failure.code.value,
+                        cleanup_failure.phase.value,
+                        cleanup_failure.retryable,
+                    )
+                    raise cleanup_failure from cleanup_error

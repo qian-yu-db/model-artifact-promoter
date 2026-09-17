@@ -66,6 +66,13 @@ def call_with_retry(
     monotonic: Callable[[], float] = time.monotonic,
     random_value: Callable[[], float] = random.random,
 ) -> T:
+    """Retry a read, transfer, or idempotent never-create operation.
+
+    Callers must not use this helper for resource creation or any mutation whose
+    outcome cannot be safely repeated or reconciled. ``max_delay`` caps the
+    exponential delay including jitter; an explicit server ``Retry-After`` may
+    require a longer delay, still subject to the elapsed-time budget.
+    """
     started = monotonic()
     for attempt in range(1, policy.max_attempts + 1):
         try:
@@ -74,12 +81,16 @@ def call_with_retry(
             elapsed = monotonic() - started
             if not is_transient_exception(exc) or attempt == policy.max_attempts:
                 raise
-            delay = min(policy.base_delay * (2 ** (attempt - 1)), policy.max_delay)
+            delay = min(
+                policy.base_delay
+                * (2 ** (attempt - 1))
+                * (1 + 0.2 * random_value()),
+                policy.max_delay,
+            )
             response = getattr(exc, "response", None)
             headers = getattr(response, "headers", {}) or {}
             if headers.get("Retry-After") is not None:
                 delay = max(delay, float(headers["Retry-After"]))
-            delay += delay * 0.2 * random_value()
             if elapsed + delay > policy.max_elapsed_seconds:
                 raise
             sleep(delay)

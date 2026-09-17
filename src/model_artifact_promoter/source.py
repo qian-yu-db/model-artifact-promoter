@@ -63,12 +63,13 @@ def _source_error(
     identity: WorkspaceIdentity,
     cause: Exception | None = None,
     run_id: str | None = None,
+    retryable: bool = False,
 ) -> PromotionError:
     return PromotionError(
         code=code,
         phase=PromotionPhase.SOURCE_READ,
         message=message,
-        retryable=False,
+        retryable=retryable,
         resources=_resources(request, identity, run_id),
         cause=cause,
     )
@@ -96,6 +97,7 @@ def _classify_source_error(
         request=request,
         identity=identity,
         cause=error,
+        retryable=is_transient_exception(error),
     )
 
 
@@ -103,39 +105,53 @@ def resolve_source(
     request: PromotionRequest,
     connection: WorkspaceConnection,
     identity: WorkspaceIdentity,
+    *,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> ResolvedSource:
     """Resolve one exact source model version and its immutable metadata."""
     client = connection.mlflow_client
     try:
-        model_version = client.get_model_version(
-            request.source_model_name, request.source_model_version
-        )
-        run_id = getattr(model_version, "run_id", None)
-        if not run_id:
-            raise _source_error(
-                code=PromotionErrorCode.SOURCE_NOT_FOUND,
-                message="source model version has no producing run",
-                request=request,
-                identity=identity,
+        def read_source() -> tuple[Any, str, SelectedMetadata, str]:
+            model_version = client.get_model_version(
+                request.source_model_name, request.source_model_version
             )
-        if (
-            request.expected_source_run_id is not None
-            and run_id != request.expected_source_run_id
-        ):
-            raise _source_error(
-                code=PromotionErrorCode.SOURCE_RUN_MISMATCH,
-                message="source model version run ID does not match the expected run ID",
-                request=request,
-                identity=identity,
-                run_id=run_id,
+            run_id = getattr(model_version, "run_id", None)
+            if not run_id:
+                raise _source_error(
+                    code=PromotionErrorCode.SOURCE_NOT_FOUND,
+                    message="source model version has no producing run",
+                    request=request,
+                    identity=identity,
+                )
+            if (
+                request.expected_source_run_id is not None
+                and run_id != request.expected_source_run_id
+            ):
+                raise _source_error(
+                    code=PromotionErrorCode.SOURCE_RUN_MISMATCH,
+                    message=(
+                        "source model version run ID does not match the expected "
+                        "run ID"
+                    ),
+                    request=request,
+                    identity=identity,
+                    run_id=run_id,
+                )
+            registered_model = client.get_registered_model(request.source_model_name)
+            run = client.get_run(run_id)
+            metadata = select_metadata(
+                client, run, registered_model, model_version, request.metadata
             )
-        registered_model = client.get_registered_model(request.source_model_name)
-        run = client.get_run(run_id)
-        metadata = select_metadata(
-            client, run, registered_model, model_version, request.metadata
-        )
-        artifact_uri = client.get_model_version_download_uri(
-            request.source_model_name, request.source_model_version
+            artifact_uri = client.get_model_version_download_uri(
+                request.source_model_name, request.source_model_version
+            )
+            return model_version, str(run_id), metadata, str(artifact_uri)
+
+        _, run_id, metadata, artifact_uri = call_with_retry(
+            read_source,
+            policy=retry_policy,
+            sleep=sleep,
         )
     except PromotionError:
         raise

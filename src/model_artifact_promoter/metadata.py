@@ -7,9 +7,11 @@ from typing import Any, Mapping
 from mlflow.entities import Metric
 
 from model_artifact_promoter.models import MetadataMode, MetadataSelection
+from model_artifact_promoter.provenance import PARAM_REGISTRATION_CREATE_OWNER
 
 
 PROTECTED_TAG_PREFIXES = ("mlflow.", "databricks.", "model_artifact_promoter.")
+PROTECTED_PARAMETER_KEYS = frozenset({PARAM_REGISTRATION_CREATE_OWNER})
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,18 @@ def _allowlisted_tags(
     return selected
 
 
+def _allowlisted_parameters(
+    available: Mapping[str, str], keys: tuple[str, ...]
+) -> dict[str, str]:
+    selected = _allowlisted_values(available, keys, "parameter")
+    protected = next(
+        (key for key in selected if key in PROTECTED_PARAMETER_KEYS), None
+    )
+    if protected is not None:
+        raise ValueError(f"protected parameter cannot be selected: {protected}")
+    return selected
+
+
 def _metric_history(client: Any, run_id: str, key: str) -> tuple[MetricRecord, ...]:
     points = [MetricRecord.from_mlflow(metric) for metric in client.get_metric_history(run_id, key)]
     return tuple(sorted(points, key=lambda point: (point.timestamp, point.step, point.value)))
@@ -119,9 +133,7 @@ def select_metadata(
         selected_run_tags: dict[str, str] = {}
         selected_model_version_tags: dict[str, str] = {}
     elif selection.mode is MetadataMode.ALLOWLISTED:
-        selected_params = _allowlisted_values(
-            params, selection.parameter_keys, "parameter"
-        )
+        selected_params = _allowlisted_parameters(params, selection.parameter_keys)
         _allowlisted_values(metrics, selection.metric_keys, "metric")
         selected_metric_keys = tuple(selection.metric_keys)
         selected_run_tags = _allowlisted_tags(run_tags, selection.run_tag_keys, "run tag")
@@ -131,7 +143,11 @@ def select_metadata(
             "model version tag",
         )
     elif selection.mode is MetadataMode.ALL_USER_DEFINED:
-        selected_params = dict(params)
+        selected_params = {
+            key: value
+            for key, value in params.items()
+            if key not in PROTECTED_PARAMETER_KEYS
+        }
         selected_metric_keys = tuple(metrics)
         selected_run_tags = _user_defined_tags(run_tags)
         selected_model_version_tags = _user_defined_tags(model_version_tags)

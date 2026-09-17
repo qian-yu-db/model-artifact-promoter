@@ -167,7 +167,12 @@ def _canonical_json(value: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"manifest JSON contains non-finite number {value}")
 
 
 def _sha256_file(path: Path) -> str:
@@ -459,8 +464,8 @@ def load_verified_bundle(bundle_root: Path) -> TransferBundle:
         raise ValueError("manifest checksum does not match manifest.sha256")
 
     try:
-        value = json.loads(manifest_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        value = json.loads(manifest_bytes, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"manifest JSON is invalid: {error}") from error
     if not isinstance(value, Mapping):
         raise ValueError("manifest must be a JSON object")

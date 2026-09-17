@@ -1,5 +1,5 @@
 import json
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
@@ -12,7 +12,7 @@ from model_artifact_promoter.manifest import (
     load_verified_bundle,
     verify_tree,
 )
-from model_artifact_promoter.metadata import SelectedMetadata
+from model_artifact_promoter.metadata import MetricRecord, SelectedMetadata
 
 
 def valid_source_tree(tmp_path):
@@ -421,3 +421,27 @@ def test_verify_tree_rejects_symlinks_added_to_bundle(valid_bundle):
 
 def test_manifest_schema_version_is_one():
     assert MANIFEST_SCHEMA_VERSION == 1
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_manifest_rejects_non_finite_metric_values(
+    tmp_path, source_reference, selected_metadata, value
+):
+    source_dir = valid_source_tree(tmp_path)
+    metadata = replace(
+        selected_metadata,
+        metrics={"loss": (MetricRecord("loss", value, 1000, 0),)},
+    )
+
+    with pytest.raises(ValueError, match="JSON|finite|range"):
+        create_bundle(
+            source_dir=source_dir,
+            bundle_root=tmp_path / "non-finite-bundle",
+            source=source_reference,
+            source_artifact_uri="dbfs:/model/artifacts",
+            destination_model_name="prod.ml.churn",
+            destination_experiment_name="/Users/team/promotions",
+            metadata=metadata,
+            package_version="0.1.0",
+            created_at="2026-09-15T12:00:00+00:00",
+        )

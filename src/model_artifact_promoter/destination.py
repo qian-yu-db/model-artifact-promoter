@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import tempfile
 import time
 from typing import Any, Callable, Iterable, Sequence, TypeVar
 
@@ -18,6 +19,7 @@ from model_artifact_promoter.errors import (
     PromotionErrorCode,
     PromotionPhase,
 )
+from model_artifact_promoter.filters import mlflow_filter_literal
 from model_artifact_promoter.manifest import TransferBundle, verify_tree
 from model_artifact_promoter.metadata import (
     MetricRecord,
@@ -49,6 +51,7 @@ class DestinationRun:
     experiment_id: str
     run_id: str
     attempt_id: str
+    forced: bool = False
 
 
 def _source_from_bundle(bundle: TransferBundle) -> SourceReference:
@@ -213,11 +216,29 @@ def _log_metadata(
     tags: Sequence[RunTag],
 ) -> None:
     for batch in _chunks(params):
-        client.log_batch(run_id=run_id, metrics=[], params=list(batch), tags=[])
+        client.log_batch(
+            run_id=run_id,
+            metrics=[],
+            params=list(batch),
+            tags=[],
+            synchronous=True,
+        )
     for batch in _chunks(metrics):
-        client.log_batch(run_id=run_id, metrics=list(batch), params=[], tags=[])
+        client.log_batch(
+            run_id=run_id,
+            metrics=list(batch),
+            params=[],
+            tags=[],
+            synchronous=True,
+        )
     for batch in _chunks(tags):
-        client.log_batch(run_id=run_id, metrics=[], params=[], tags=list(batch))
+        client.log_batch(
+            run_id=run_id,
+            metrics=[],
+            params=[],
+            tags=list(batch),
+            synchronous=True,
+        )
 
 
 def _assert_provenance(
@@ -241,11 +262,12 @@ def _assert_provenance(
         )
 
 
-def _destination_run(run: Any, attempt_id: str) -> DestinationRun:
+def _destination_run(run: Any, attempt_id: str, *, forced: bool) -> DestinationRun:
     return DestinationRun(
         experiment_id=str(run.info.experiment_id),
         run_id=str(run.info.run_id),
         attempt_id=attempt_id,
+        forced=forced,
     )
 
 
@@ -267,13 +289,22 @@ def _reconcile_created_run(
     experiment_id: str,
     attempt_id: str,
     create_error: Exception,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
 ) -> Any:
     client = connection.mlflow_client
     try:
-        matches = client.search_runs(
-            experiment_ids=[experiment_id],
-            filter_string=f"tags.`{TAG_ATTEMPT_ID}` = '{attempt_id}'",
-            max_results=2,
+        matches = call_with_retry(
+            lambda: client.search_runs(
+                experiment_ids=[experiment_id],
+                filter_string=(
+                    f"tags.`{TAG_ATTEMPT_ID}` = "
+                    f"{mlflow_filter_literal(attempt_id)}"
+                ),
+                max_results=2,
+            ),
+            policy=retry_policy,
+            sleep=sleep,
         )
     except Exception as search_error:
         raise _destination_error(
@@ -312,6 +343,8 @@ def _create_run_once(
     experiment_id: str,
     attempt_id: str,
     forced: bool,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
 ) -> Any:
     source = _source_from_bundle(bundle)
     tags = _run_tags(
@@ -337,6 +370,8 @@ def _create_run_once(
                 experiment_id=experiment_id,
                 attempt_id=attempt_id,
                 create_error=error,
+                retry_policy=retry_policy,
+                sleep=sleep,
             )
         raise _destination_error(
             bundle=bundle,
@@ -348,12 +383,130 @@ def _create_run_once(
         ) from error
 
 
-def mark_run_failed(connection: WorkspaceConnection, run_id: str) -> None:
+def mark_run_failed(
+    connection: WorkspaceConnection,
+    run_id: str,
+    *,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    sleep: Callable[[float], None] = time.sleep,
+    preserve_verified_finish: bool = False,
+) -> None:
     """Best-effort terminal marking that never hides the original failure."""
     try:
-        connection.mlflow_client.set_terminated(run_id, status="FAILED")
+        try:
+            current = call_with_retry(
+                lambda: connection.mlflow_client.get_run(run_id),
+                policy=retry_policy,
+                sleep=sleep,
+            )
+        except Exception:
+            current = None
+        current_tags = getattr(getattr(current, "data", None), "tags", {})
+        if preserve_verified_finish and (
+            getattr(getattr(current, "info", None), "status", None) == "FINISHED"
+            and isinstance(current_tags, Mapping)
+            and current_tags.get(TAG_TRANSFER_STATE) == "VERIFIED"
+        ):
+            return
+        call_with_retry(
+            lambda: connection.mlflow_client.set_terminated(
+                run_id, status="FAILED"
+            ),
+            policy=retry_policy,
+            sleep=sleep,
+        )
     except Exception:
         pass
+
+
+def _read_run_with_retry(
+    client: Any,
+    run_id: str,
+    *,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
+) -> Any:
+    return call_with_retry(
+        lambda: client.get_run(run_id),
+        policy=retry_policy,
+        sleep=sleep,
+    )
+
+
+def _set_verified_transfer_state(
+    client: Any,
+    run_id: str,
+    *,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
+) -> Any:
+    write_error: Exception | None = None
+    try:
+        call_with_retry(
+            lambda: client.set_tag(
+                run_id,
+                TAG_TRANSFER_STATE,
+                "VERIFIED",
+                synchronous=True,
+            ),
+            policy=retry_policy,
+            sleep=sleep,
+        )
+    except Exception as error:
+        write_error = error
+
+    try:
+        run = _read_run_with_retry(
+            client,
+            run_id,
+            retry_policy=retry_policy,
+            sleep=sleep,
+        )
+    except Exception:
+        if write_error is not None:
+            raise write_error
+        raise
+    tags = getattr(getattr(run, "data", None), "tags", None)
+    if isinstance(tags, Mapping) and tags.get(TAG_TRANSFER_STATE) == "VERIFIED":
+        return run
+    if write_error is not None:
+        raise write_error
+    raise AssertionError("destination run VERIFIED transfer state was not persisted")
+
+
+def _finish_run(
+    client: Any,
+    run_id: str,
+    *,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
+) -> Any:
+    write_error: Exception | None = None
+    try:
+        call_with_retry(
+            lambda: client.set_terminated(run_id, status="FINISHED"),
+            policy=retry_policy,
+            sleep=sleep,
+        )
+    except Exception as error:
+        write_error = error
+
+    try:
+        run = _read_run_with_retry(
+            client,
+            run_id,
+            retry_policy=retry_policy,
+            sleep=sleep,
+        )
+    except Exception:
+        if write_error is not None:
+            raise write_error
+        raise
+    if getattr(getattr(run, "info", None), "status", None) == "FINISHED":
+        return run
+    if write_error is not None:
+        raise write_error
+    raise AssertionError("destination run FINISHED status was not persisted")
 
 
 def _verify_run_values(
@@ -402,6 +555,8 @@ def write_destination_run(
         experiment_id=experiment_id,
         attempt_id=attempt_id,
         forced=forced,
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     run_id = str(created.info.run_id)
     client = connection.mlflow_client
@@ -418,8 +573,22 @@ def write_destination_run(
             metrics=metrics,
             tags=tags,
         )
-        run = _complete_run_or_fallback(client.get_run(run_id), reconciled_run)
-        assert_run_metadata_matches(client, run, _selected_metadata(bundle))
+        run = _complete_run_or_fallback(
+            _read_run_with_retry(
+                client,
+                run_id,
+                retry_policy=retry_policy,
+                sleep=sleep,
+            ),
+            reconciled_run,
+        )
+        call_with_retry(
+            lambda: assert_run_metadata_matches(
+                client, run, _selected_metadata(bundle)
+            ),
+            policy=retry_policy,
+            sleep=sleep,
+        )
 
         stage = "upload"
         call_with_retry(
@@ -430,34 +599,77 @@ def write_destination_run(
             sleep=sleep,
         )
 
-        stage = "checksum"
-        downloaded = client.download_artifacts(run_id, "model")
-        verify_tree(Path(downloaded), bundle.manifest.files)
+        with tempfile.TemporaryDirectory(
+            prefix="model-artifact-promoter-run-verify-"
+        ) as verification_dir:
+            stage = "download"
+            downloaded = call_with_retry(
+                lambda: client.download_artifacts(
+                    run_id,
+                    "model",
+                    dst_path=verification_dir,
+                ),
+                policy=retry_policy,
+                sleep=sleep,
+            )
+            stage = "checksum"
+            verify_tree(Path(downloaded), bundle.manifest.files)
 
         stage = "finalize"
-        client.set_tag(run_id, TAG_TRANSFER_STATE, "VERIFIED")
-        verified = _complete_run_or_fallback(client.get_run(run_id), reconciled_run)
-        _verify_run_values(
-            bundle=bundle,
-            connection=connection,
-            run=verified,
-            attempt_id=attempt_id,
-            forced=forced,
-            transfer_state="VERIFIED",
+        verified = _complete_run_or_fallback(
+            _set_verified_transfer_state(
+                client,
+                run_id,
+                retry_policy=retry_policy,
+                sleep=sleep,
+            ),
+            reconciled_run,
         )
-        client.set_terminated(run_id, status="FINISHED")
-        return DestinationRun(experiment_id, run_id, attempt_id)
+        call_with_retry(
+            lambda: _verify_run_values(
+                bundle=bundle,
+                connection=connection,
+                run=verified,
+                attempt_id=attempt_id,
+                forced=forced,
+                transfer_state="VERIFIED",
+            ),
+            policy=retry_policy,
+            sleep=sleep,
+        )
+        _finish_run(
+            client,
+            run_id,
+            retry_policy=retry_policy,
+            sleep=sleep,
+        )
+        return DestinationRun(experiment_id, run_id, attempt_id, forced=forced)
     except PromotionError:
-        mark_run_failed(connection, run_id)
+        mark_run_failed(
+            connection,
+            run_id,
+            retry_policy=retry_policy,
+            sleep=sleep,
+            preserve_verified_finish=stage == "finalize",
+        )
         raise
     except Exception as error:
-        mark_run_failed(connection, run_id)
+        mark_run_failed(
+            connection,
+            run_id,
+            retry_policy=retry_policy,
+            sleep=sleep,
+            preserve_verified_finish=stage == "finalize",
+        )
         if stage == "metadata":
             code = PromotionErrorCode.METADATA_COPY_FAILED
             message = "destination run metadata transfer failed"
         elif stage == "upload":
             code = PromotionErrorCode.ARTIFACT_UPLOAD_FAILED
             message = "destination model artifact upload failed"
+        elif stage == "download":
+            code = PromotionErrorCode.ARTIFACT_DOWNLOAD_FAILED
+            message = "destination run artifact verification download failed"
         elif stage == "checksum":
             code = PromotionErrorCode.CHECKSUM_MISMATCH
             message = "destination run artifact verification failed"
@@ -468,7 +680,10 @@ def write_destination_run(
             bundle=bundle,
             code=code,
             message=message,
-            retryable=stage == "upload" and is_transient_exception(error),
+            retryable=(
+                stage in {"metadata", "upload", "download", "finalize"}
+                and is_transient_exception(error)
+            ),
             experiment_id=experiment_id,
             run_id=run_id,
             cause=error,
@@ -480,45 +695,111 @@ def verify_destination_run(
     bundle: TransferBundle,
     connection: WorkspaceConnection,
     run_id: str,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> DestinationRun:
     """Reverify a finished destination run without repairing or recreating it."""
     client = connection.mlflow_client
     try:
-        run = client.get_run(run_id)
+        run = _read_run_with_retry(
+            client,
+            run_id,
+            retry_policy=retry_policy,
+            sleep=sleep,
+        )
+    except Exception as error:
+        raise _destination_error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_WRITE_FAILED,
+            message="destination promotion run could not be read",
+            retryable=is_transient_exception(error),
+            run_id=run_id,
+            cause=error,
+            phase=PromotionPhase.VERIFICATION,
+        ) from error
+
+    experiment_id = str(getattr(run.info, "experiment_id", "")) or None
+    try:
         actual_tags = run.data.tags
         attempt_id = actual_tags.get(TAG_ATTEMPT_ID)
         attempt_kind = actual_tags.get(TAG_ATTEMPT_KIND)
         if not attempt_id or attempt_kind not in {"normal", "forced"}:
             raise AssertionError("destination run has invalid attempt provenance")
-        _verify_run_values(
-            bundle=bundle,
-            connection=connection,
-            run=run,
-            attempt_id=attempt_id,
-            forced=attempt_kind == "forced",
-            transfer_state="VERIFIED",
+        call_with_retry(
+            lambda: _verify_run_values(
+                bundle=bundle,
+                connection=connection,
+                run=run,
+                attempt_id=attempt_id,
+                forced=attempt_kind == "forced",
+                transfer_state="VERIFIED",
+            ),
+            policy=retry_policy,
+            sleep=sleep,
         )
         if getattr(run.info, "status", None) != "FINISHED":
             raise AssertionError("destination run is not FINISHED")
-        downloaded = client.download_artifacts(run_id, "model")
-        verify_tree(Path(downloaded), bundle.manifest.files)
-        return _destination_run(run, attempt_id)
-    except PromotionError:
-        raise
     except Exception as error:
-        experiment_id = None
-        if "run" in locals():
-            experiment_id = str(getattr(run.info, "experiment_id", "")) or None
         raise _destination_error(
             bundle=bundle,
-            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            code=(
+                PromotionErrorCode.DESTINATION_WRITE_FAILED
+                if is_transient_exception(error)
+                else PromotionErrorCode.DESTINATION_CONFLICT
+            ),
             message="destination run verification failed",
-            retryable=False,
+            retryable=is_transient_exception(error),
             experiment_id=experiment_id,
             run_id=run_id,
             cause=error,
             phase=PromotionPhase.VERIFICATION,
         ) from error
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="model-artifact-promoter-run-verify-"
+        ) as verification_dir:
+            downloaded = call_with_retry(
+                lambda: client.download_artifacts(
+                    run_id,
+                    "model",
+                    dst_path=verification_dir,
+                ),
+                policy=retry_policy,
+                sleep=sleep,
+            )
+            try:
+                verify_tree(Path(downloaded), bundle.manifest.files)
+            except Exception as error:
+                raise _destination_error(
+                    bundle=bundle,
+                    code=PromotionErrorCode.DESTINATION_CONFLICT,
+                    message="destination run artifact verification failed",
+                    retryable=False,
+                    experiment_id=experiment_id,
+                    run_id=run_id,
+                    cause=error,
+                    phase=PromotionPhase.VERIFICATION,
+                ) from error
+    except PromotionError:
+        raise
+    except Exception as error:
+        raise _destination_error(
+            bundle=bundle,
+            code=PromotionErrorCode.ARTIFACT_DOWNLOAD_FAILED,
+            message="destination run artifact verification download failed",
+            retryable=is_transient_exception(error),
+            experiment_id=experiment_id,
+            run_id=run_id,
+            cause=error,
+            phase=PromotionPhase.VERIFICATION,
+        ) from error
+
+    return _destination_run(
+        run,
+        attempt_id,
+        forced=attempt_kind == "forced",
+    )
 
 
 def ensure_registered_model(
@@ -526,11 +807,17 @@ def ensure_registered_model(
     bundle: TransferBundle,
     connection: WorkspaceConnection,
     model_name: str,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Any:
     """Return an existing model container or create it without changing a winner."""
     client = connection.mlflow_client
     try:
-        return client.get_registered_model(model_name)
+        return call_with_retry(
+            lambda: client.get_registered_model(model_name),
+            policy=retry_policy,
+            sleep=sleep,
+        )
     except Exception as read_error:
         if not _is_not_found(read_error):
             raise _destination_error(
@@ -561,7 +848,11 @@ def ensure_registered_model(
             ) from error
 
     try:
-        return client.get_registered_model(model_name)
+        return call_with_retry(
+            lambda: client.get_registered_model(model_name),
+            policy=retry_policy,
+            sleep=sleep,
+        )
     except Exception as reread_error:
         raise _destination_error(
             bundle=bundle,

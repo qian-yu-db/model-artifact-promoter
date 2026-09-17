@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+import tempfile
 import time
 from typing import Any, Callable
 import uuid
@@ -19,10 +20,13 @@ from model_artifact_promoter.errors import (
     PromotionErrorCode,
     PromotionPhase,
 )
+from model_artifact_promoter.filters import mlflow_filter_literal
 from model_artifact_promoter.manifest import TransferBundle, verify_tree
 from model_artifact_promoter.models import PromotionRequest, SourceReference
 from model_artifact_promoter.provenance import (
+    PARAM_REGISTRATION_CREATE_OWNER,
     TAG_ATTEMPT_ID,
+    TAG_ATTEMPT_KIND,
     TAG_REGISTRATION_CREATE_ISSUED,
     provenance_tags,
 )
@@ -30,9 +34,7 @@ from model_artifact_promoter.retry import call_with_retry, is_transient_exceptio
 
 
 _POLL_DELAY_SECONDS = 1.0
-REGISTRATION_CREATE_OWNER_PARAM = (
-    "model_artifact_promoter.registration_create_owner"
-)
+REGISTRATION_CREATE_OWNER_PARAM = PARAM_REGISTRATION_CREATE_OWNER
 
 
 @dataclass(frozen=True)
@@ -143,10 +145,6 @@ def _error(
     )
 
 
-def _filter_value(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("'", "\\'")
-
-
 def _status_code(error: Exception) -> int | None:
     getter = getattr(error, "get_http_status_code", None)
     if callable(getter):
@@ -189,7 +187,7 @@ def _search_exact_versions(
         while True:
             page = call_with_retry(
                 lambda page_token=page_token: connection.mlflow_client.search_model_versions(
-                    filter_string=f"name = '{_filter_value(model_name)}'",
+                    filter_string=f"name = {mlflow_filter_literal(model_name)}",
                     max_results=100,
                     page_token=page_token,
                 ),
@@ -344,6 +342,7 @@ def _mark_registration_create_issued(
                 run_id,
                 TAG_REGISTRATION_CREATE_ISSUED,
                 attempt_id,
+                synchronous=True,
             ),
             sleep=sleep,
         )
@@ -393,6 +392,7 @@ def _claim_registration_create_owner(
             run_id,
             REGISTRATION_CREATE_OWNER_PARAM,
             owner_token,
+            synchronous=True,
         )
     except Exception as error:
         claim_error = error
@@ -481,10 +481,22 @@ def _verify_ready_version(
     if not isinstance(actual_tags, Mapping):
         actual_tags = {}
     attempt_id = expected_tags[TAG_ATTEMPT_ID]
+    attempt_kind = expected_tags.get(TAG_ATTEMPT_KIND)
+    if attempt_kind not in {"normal", "forced"}:
+        raise _error(
+            bundle=bundle,
+            code=PromotionErrorCode.DESTINATION_CONFLICT,
+            message="destination model version has invalid attempt provenance",
+            retryable=False,
+            destination_run_id=expected_run_id,
+            model_name=model_name,
+            model_version=model_version,
+            phase=PromotionPhase.VERIFICATION,
+        )
     immutable_provenance = _provenance_tags(
         bundle,
         attempt_id=attempt_id,
-        forced=request.force_new_version,
+        forced=attempt_kind == "forced",
     )
     if any(
         key in actual_tags and actual_tags.get(key) != value
@@ -587,39 +599,45 @@ def _verify_ready_version(
         )
 
     try:
-        artifact_uri = call_with_retry(
-            lambda: client.get_model_version_download_uri(
-                model_name, model_version
-            ),
-            sleep=sleep,
-        )
-        downloaded = call_with_retry(
-            lambda: downloader(
-                artifact_uri=artifact_uri,
-                tracking_uri=client.tracking_uri,
-            ),
-            sleep=sleep,
-        )
+        with tempfile.TemporaryDirectory(
+            prefix="model-artifact-promoter-version-verify-"
+        ) as verification_dir:
+            artifact_uri = call_with_retry(
+                lambda: client.get_model_version_download_uri(
+                    model_name, model_version
+                ),
+                sleep=sleep,
+            )
+            downloaded = call_with_retry(
+                lambda: downloader(
+                    artifact_uri=artifact_uri,
+                    dst_path=verification_dir,
+                    tracking_uri=client.tracking_uri,
+                ),
+                sleep=sleep,
+            )
+            try:
+                verify_tree(Path(downloaded), bundle.manifest.files)
+            except Exception as error:
+                raise _error(
+                    bundle=bundle,
+                    code=PromotionErrorCode.CHECKSUM_MISMATCH,
+                    message="registered model artifact verification failed",
+                    retryable=False,
+                    destination_run_id=expected_run_id,
+                    model_name=model_name,
+                    model_version=model_version,
+                    cause=error,
+                    phase=PromotionPhase.VERIFICATION,
+                ) from error
+    except PromotionError:
+        raise
     except Exception as error:
         raise _error(
             bundle=bundle,
             code=PromotionErrorCode.ARTIFACT_DOWNLOAD_FAILED,
             message="registered model artifact download failed",
             retryable=is_transient_exception(error),
-            destination_run_id=expected_run_id,
-            model_name=model_name,
-            model_version=model_version,
-            cause=error,
-            phase=PromotionPhase.VERIFICATION,
-        ) from error
-    try:
-        verify_tree(Path(downloaded), bundle.manifest.files)
-    except Exception as error:
-        raise _error(
-            bundle=bundle,
-            code=PromotionErrorCode.CHECKSUM_MISMATCH,
-            message="registered model artifact verification failed",
-            retryable=False,
             destination_run_id=expected_run_id,
             model_name=model_name,
             model_version=model_version,
@@ -742,17 +760,18 @@ def resume_and_verify(
 ) -> RegisteredDestination:
     """Wait for and verify an already-created version; never create a version."""
     model_name = request.destination_model_name
+    attempt_id, forced = _attempt_identity_for_resume(
+        bundle=bundle,
+        connection=connection,
+        expected_run_id=expected_run_id,
+        request=request,
+        model_version=str(model_version),
+        sleep=sleep,
+    )
     tags = _version_tags(
         bundle,
-        attempt_id=_attempt_id_for_resume(
-            bundle=bundle,
-            connection=connection,
-            expected_run_id=expected_run_id,
-            request=request,
-            model_version=str(model_version),
-            sleep=sleep,
-        ),
-        forced=request.force_new_version,
+        attempt_id=attempt_id,
+        forced=forced,
     )
     return _poll_and_verify(
         bundle=bundle,
@@ -768,7 +787,7 @@ def resume_and_verify(
     )
 
 
-def _attempt_id_for_resume(
+def _attempt_identity_for_resume(
     *,
     bundle: TransferBundle,
     connection: WorkspaceConnection,
@@ -776,7 +795,7 @@ def _attempt_id_for_resume(
     request: PromotionRequest,
     model_version: str,
     sleep: Callable[[float], None],
-) -> str:
+) -> tuple[str, bool]:
     run = _read_run(
         bundle=bundle,
         connection=connection,
@@ -789,7 +808,12 @@ def _attempt_id_for_resume(
     if not isinstance(run_tags, Mapping):
         run_tags = {}
     attempt_id = run_tags.get(TAG_ATTEMPT_ID)
-    if not isinstance(attempt_id, str) or not attempt_id:
+    attempt_kind = run_tags.get(TAG_ATTEMPT_KIND)
+    if (
+        not isinstance(attempt_id, str)
+        or not attempt_id
+        or attempt_kind not in {"normal", "forced"}
+    ):
         raise _error(
             bundle=bundle,
             code=PromotionErrorCode.DESTINATION_CONFLICT,
@@ -803,7 +827,7 @@ def _attempt_id_for_resume(
     expected_run_tags = _provenance_tags(
         bundle,
         attempt_id=attempt_id,
-        forced=request.force_new_version,
+        forced=attempt_kind == "forced",
     )
     if any(run_tags.get(key) != value for key, value in expected_run_tags.items()):
         raise _error(
@@ -816,7 +840,7 @@ def _attempt_id_for_resume(
             model_version=model_version,
             phase=PromotionPhase.VERIFICATION,
         )
-    return attempt_id
+    return attempt_id, attempt_kind == "forced"
 
 
 def verify_existing_ready_version(
@@ -858,12 +882,12 @@ def register_and_verify(
     tags = _version_tags(
         bundle,
         attempt_id=destination_run.attempt_id,
-        forced=request.force_new_version,
+        forced=destination_run.forced,
     )
     identity_tags = _provenance_tags(
         bundle,
         attempt_id=destination_run.attempt_id,
-        forced=request.force_new_version,
+        forced=destination_run.forced,
     )
     existing = _one_reconciled_version(
         bundle=bundle,

@@ -22,6 +22,9 @@ TAG_PROMOTION_TIMESTAMP = f"{TAG_PREFIX}promotion_timestamp"
 TAG_TRANSFER_STATE = f"{TAG_PREFIX}transfer_state"
 TAG_REGISTRATION_CREATE_ISSUED = f"{TAG_PREFIX}registration_create_issued"
 TAG_PACKAGE_VERSION = f"{TAG_PREFIX}package_version"
+PARAM_REGISTRATION_CREATE_OWNER = (
+    "model_artifact_promoter.registration_create_owner"
+)
 
 
 def _canonical_json(value: object) -> bytes:

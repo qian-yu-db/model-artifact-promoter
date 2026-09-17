@@ -6,6 +6,7 @@ import model_artifact_promoter.reconcile as reconcile_module
 from model_artifact_promoter.errors import PromotionError, PromotionErrorCode
 from model_artifact_promoter.provenance import (
     TAG_ATTEMPT_ID,
+    TAG_ATTEMPT_KIND,
     TAG_MANIFEST_SCHEMA_VERSION,
     TAG_MANIFEST_SHA256,
     TAG_PACKAGE_VERSION,
@@ -27,6 +28,7 @@ class Page(list):
 
 def identity_tags(
     *,
+    attempt_kind="normal",
     manifest_sha256="a" * 64,
     manifest_schema_version="1",
     package_version="0.1.0",
@@ -35,6 +37,7 @@ def identity_tags(
     return {
         TAG_PROMOTION_ID: "promotion-1",
         TAG_ATTEMPT_ID: "attempt-1",
+        TAG_ATTEMPT_KIND: attempt_kind,
         TAG_MANIFEST_SHA256: manifest_sha256,
         TAG_MANIFEST_SCHEMA_VERSION: manifest_schema_version,
         TAG_PACKAGE_VERSION: package_version,
@@ -51,8 +54,8 @@ def matching_version(number, status, run_id, **identity):
     )
 
 
-def verified_run(run_id):
-    tags = identity_tags()
+def verified_run(run_id, *, attempt_kind="normal"):
+    tags = identity_tags(attempt_kind=attempt_kind)
     tags[TAG_TRANSFER_STATE] = "VERIFIED"
     return SimpleNamespace(
         info=SimpleNamespace(run_id=run_id, status="FINISHED"),
@@ -132,6 +135,37 @@ def test_highest_ready_version_is_selected(destination_connection):
     ]
     decision = decide(destination_connection)
     assert decision.model_version == "7"
+
+
+def test_normal_reuse_ignores_a_newer_forced_ready_version(
+    destination_connection,
+):
+    destination_connection.mlflow_client.search_model_versions.return_value = [
+        matching_version("2", "READY", "normal-run", attempt_kind="normal"),
+        matching_version("7", "READY", "forced-run", attempt_kind="forced"),
+    ]
+
+    decision = decide(destination_connection)
+
+    assert decision.action is ReconciliationAction.REUSE_READY
+    assert decision.model_version == "2"
+    assert decision.run_id == "normal-run"
+    assert decision.attempt_kind == "normal"
+
+
+def test_forced_verified_run_without_version_is_resumed_with_stored_kind(
+    destination_connection,
+):
+    destination_connection.mlflow_client.search_model_versions.return_value = []
+    destination_connection.mlflow_client.search_runs.return_value = [
+        verified_run("forced-run", attempt_kind="forced")
+    ]
+
+    decision = decide(destination_connection, force_new_version=True)
+
+    assert decision.action is ReconciliationAction.RESUME_RUN
+    assert decision.run_id == "forced-run"
+    assert decision.attempt_kind == "forced"
 
 
 def test_multiple_pending_versions_are_a_conflict(destination_connection):
@@ -229,6 +263,28 @@ def test_version_search_reads_all_pages_and_uses_exact_promotion_id(
     assert destination_connection.mlflow_client.search_model_versions.call_count == 2
     first = destination_connection.mlflow_client.search_model_versions.call_args_list[0]
     assert first.kwargs["filter_string"] == "name = 'prod.ml.churn'"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_filter"),
+    [
+        ("prod.ml.customer's_churn", 'name = "prod.ml.customer\'s_churn"'),
+        (r"prod.ml.customer\churn", r"name = 'prod.ml.customer\churn'"),
+    ],
+)
+def test_version_search_uses_a_grammar_safe_model_name_literal(
+    destination_connection, model_name, expected_filter
+):
+    decide_reconciliation(
+        connection=destination_connection,
+        destination_model_name=model_name,
+        destination_experiment_id="exp-1",
+        promotion_id="promotion-1",
+        force_new_version=False,
+    )
+
+    call = destination_connection.mlflow_client.search_model_versions.call_args
+    assert call.kwargs["filter_string"] == expected_filter
 
 
 def test_run_search_reads_all_pages_and_ignores_foreign_promotions(

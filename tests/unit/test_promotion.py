@@ -8,6 +8,7 @@ import pytest
 import model_artifact_promoter.promotion as promotion_module
 from model_artifact_promoter.destination import DestinationRun
 from model_artifact_promoter.errors import (
+    PartialResources,
     PromotionError,
     PromotionErrorCode,
     PromotionPhase,
@@ -39,6 +40,11 @@ class RuntimeFakes:
     create_bundle_kwargs: dict = field(default_factory=dict)
     last_bundle_root: Path | None = None
     raise_from_bundle: Exception | None = None
+    raise_from_resolve: Exception | None = None
+    raise_from_verify_run: Exception | None = None
+    raise_from_register: Exception | None = None
+    verified_run_experiment_id: str = "dst-exp"
+    verified_run_forced: bool = False
     finalized_stale_run_ids: tuple[str, ...] | None = None
 
     @property
@@ -74,7 +80,12 @@ class RuntimeFakes:
         )
 
         monkeypatch.setattr(promotion_module, "run_preflight", lambda *args: preflight)
-        monkeypatch.setattr(promotion_module, "resolve_source", lambda *args: resolved)
+        def fake_resolve(*args):
+            if self.raise_from_resolve is not None:
+                raise self.raise_from_resolve
+            return resolved
+
+        monkeypatch.setattr(promotion_module, "resolve_source", fake_resolve)
         monkeypatch.setattr(
             promotion_module,
             "compute_promotion_id",
@@ -112,10 +123,19 @@ class RuntimeFakes:
 
         def fake_verify_run(**kwargs):
             self.calls.append("verify_destination_run")
-            return DestinationRun("dst-exp", "dst-run", "attempt-1")
+            if self.raise_from_verify_run is not None:
+                raise self.raise_from_verify_run
+            return DestinationRun(
+                self.verified_run_experiment_id,
+                "dst-run",
+                "attempt-1",
+                forced=self.verified_run_forced,
+            )
 
         def fake_register(**kwargs):
             self.calls.append("register_and_verify")
+            if self.raise_from_register is not None:
+                raise self.raise_from_register
             self.created_version_count += 1
             return RegisteredDestination("prod.ml.churn", "7", "dst-run")
 
@@ -207,6 +227,9 @@ def test_ready_promotion_is_verified_and_reused(
     assert runtime_fakes.created_run_count == 0
     assert runtime_fakes.created_version_count == 0
     assert "verify_existing_ready_version" in runtime_fakes.calls
+    assert runtime_fakes.calls.index("verify_destination_run") < (
+        runtime_fakes.calls.index("verify_existing_ready_version")
+    )
 
 
 def test_reconciliation_logs_known_attempt_run_and_version_ids(
@@ -262,6 +285,68 @@ def test_resume_branches(
     )
     assert required_call in runtime_fakes.calls
     assert runtime_fakes.created_version_count == created_versions
+    if action is ReconciliationAction.RESUME_PENDING:
+        assert runtime_fakes.calls.index("verify_destination_run") < (
+            runtime_fakes.calls.index("resume_and_verify")
+        )
+
+
+@pytest.mark.parametrize(
+    "action", [ReconciliationAction.REUSE_READY, ReconciliationAction.RESUME_PENDING]
+)
+def test_reconciled_version_run_must_belong_to_preflight_experiment(
+    monkeypatch,
+    promotion_request,
+    connections,
+    runtime_fakes,
+    action,
+):
+    runtime_fakes.decision = runtime_fakes.with_manifest_identity(
+        action,
+        run_id="dst-run",
+        model_version="7",
+    )
+    runtime_fakes.verified_run_experiment_id = "other-exp"
+    runtime_fakes.install(monkeypatch)
+
+    with pytest.raises(PromotionError) as raised:
+        promote_model_version(
+            promotion_request,
+            source=connections.source,
+            destination=connections.destination,
+        )
+
+    assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
+    assert "resume_and_verify" not in runtime_fakes.calls
+    assert "verify_existing_ready_version" not in runtime_fakes.calls
+
+
+def test_ready_reuse_stops_when_destination_run_verification_fails(
+    monkeypatch, promotion_request, connections, runtime_fakes
+):
+    runtime_fakes.decision = runtime_fakes.with_manifest_identity(
+        ReconciliationAction.REUSE_READY,
+        run_id="dst-run",
+        model_version="7",
+    )
+    runtime_fakes.raise_from_verify_run = PromotionError(
+        code=PromotionErrorCode.DESTINATION_CONFLICT,
+        phase=PromotionPhase.VERIFICATION,
+        message="destination run metadata is corrupt",
+        retryable=False,
+        resources=PartialResources(destination_run_id="dst-run"),
+    )
+    runtime_fakes.install(monkeypatch)
+
+    with pytest.raises(PromotionError) as raised:
+        promote_model_version(
+            promotion_request,
+            source=connections.source,
+            destination=connections.destination,
+        )
+
+    assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
+    assert "verify_existing_ready_version" not in runtime_fakes.calls
 
 
 def test_configured_transfer_directory_is_retained(
@@ -453,6 +538,10 @@ def test_structured_error_is_preserved(
         phase=PromotionPhase.VERIFICATION,
         message="mismatch",
         retryable=False,
+        resources=PartialResources(
+            destination_run_id="component-run",
+            transfer_dir=runtime_fakes.bundle.root,
+        ),
     )
     runtime_fakes.raise_from_bundle = expected
     with pytest.raises(PromotionError) as raised:
@@ -461,6 +550,95 @@ def test_structured_error_is_preserved(
             source=connections.source,
             destination=connections.destination,
         )
+    assert raised.value is expected
+    assert raised.value.resources.source_workspace_id == 11
+    assert raised.value.resources.destination_workspace_id == 22
+    assert raised.value.resources.destination_experiment_id == "dst-exp"
+    assert raised.value.resources.destination_run_id == "component-run"
+    assert raised.value.resources.transfer_dir is None
+
+
+def test_source_error_is_enriched_with_preflight_destination_resources(
+    monkeypatch, promotion_request, connections, runtime_fakes
+):
+    runtime_fakes.raise_from_resolve = PromotionError(
+        code=PromotionErrorCode.SOURCE_NOT_FOUND,
+        phase=PromotionPhase.SOURCE_READ,
+        message="source disappeared",
+        retryable=False,
+    )
+    runtime_fakes.install(monkeypatch)
+
+    with pytest.raises(PromotionError) as raised:
+        promote_model_version(
+            promotion_request,
+            source=connections.source,
+            destination=connections.destination,
+        )
+
+    assert raised.value.resources.destination_workspace_id == 22
+    assert raised.value.resources.destination_experiment_id == "dst-exp"
+
+
+def _install_failing_implicit_cleanup(monkeypatch, tmp_path):
+    real_factory = promotion_module.tempfile.TemporaryDirectory
+
+    class FailingCleanupDirectory:
+        def __init__(self, **kwargs):
+            self._delegate = real_factory(dir=tmp_path, **kwargs)
+            self.name = self._delegate.name
+
+        def cleanup(self):
+            self._delegate.cleanup()
+            raise OSError("temporary cleanup failed")
+
+    def factory(*args, **kwargs):
+        if kwargs.get("prefix") == "model-artifact-promoter-":
+            return FailingCleanupDirectory(**kwargs)
+        return real_factory(*args, **kwargs)
+
+    monkeypatch.setattr(promotion_module.tempfile, "TemporaryDirectory", factory)
+
+
+def test_cleanup_failure_after_success_is_structured(
+    monkeypatch, promotion_request, connections, runtime_fakes, tmp_path
+):
+    runtime_fakes.install(monkeypatch)
+    _install_failing_implicit_cleanup(monkeypatch, tmp_path)
+
+    with pytest.raises(PromotionError) as raised:
+        promote_model_version(
+            promotion_request,
+            source=connections.source,
+            destination=connections.destination,
+        )
+
+    assert raised.value.code is PromotionErrorCode.UNEXPECTED_ERROR
+    assert raised.value.resources.destination_run_id == "dst-run"
+    assert raised.value.resources.destination_model_version == "7"
+    assert raised.value.resources.transfer_dir is None
+
+
+def test_cleanup_failure_does_not_mask_existing_structured_failure(
+    monkeypatch, promotion_request, connections, runtime_fakes, tmp_path
+):
+    expected = PromotionError(
+        code=PromotionErrorCode.CHECKSUM_MISMATCH,
+        phase=PromotionPhase.VERIFICATION,
+        message="mismatch",
+        retryable=False,
+    )
+    runtime_fakes.raise_from_bundle = expected
+    runtime_fakes.install(monkeypatch)
+    _install_failing_implicit_cleanup(monkeypatch, tmp_path)
+
+    with pytest.raises(PromotionError) as raised:
+        promote_model_version(
+            promotion_request,
+            source=connections.source,
+            destination=connections.destination,
+        )
+
     assert raised.value is expected
 
 

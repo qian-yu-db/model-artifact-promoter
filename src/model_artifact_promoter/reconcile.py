@@ -17,8 +17,10 @@ from model_artifact_promoter.errors import (
     PromotionPhase,
 )
 from model_artifact_promoter.models import PriorAttempt
+from model_artifact_promoter.filters import mlflow_filter_literal
 from model_artifact_promoter.provenance import (
     TAG_ATTEMPT_ID,
+    TAG_ATTEMPT_KIND,
     TAG_MANIFEST_SCHEMA_VERSION,
     TAG_MANIFEST_SHA256,
     TAG_PACKAGE_VERSION,
@@ -46,6 +48,7 @@ class ReconciliationDecision:
     run_id: str | None = None
     model_version: str | None = None
     attempt_id: str | None = None
+    attempt_kind: str | None = None
     manifest_sha256: str | None = None
     manifest_schema_version: int | None = None
     manifest_package_version: str | None = None
@@ -67,11 +70,8 @@ class _RemoteObject:
     value: Any
     tags: Mapping[str, str]
     attempt_id: str
+    attempt_kind: str
     identity: _ManifestIdentity
-
-
-def _filter_value(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
 def _status_code(error: Exception) -> int | None:
@@ -156,7 +156,9 @@ def _search_versions(
         while True:
             page = call_with_retry(
                 lambda page_token=page_token: connection.mlflow_client.search_model_versions(
-                    filter_string=f"name = '{_filter_value(destination_model_name)}'",
+                    filter_string=(
+                        f"name = {mlflow_filter_literal(destination_model_name)}"
+                    ),
                     max_results=_PAGE_SIZE,
                     page_token=page_token,
                 )
@@ -193,7 +195,7 @@ def _search_runs(
                     experiment_ids=[destination_experiment_id],
                     filter_string=(
                         f"tags.`{TAG_PROMOTION_ID}` = "
-                        f"'{_filter_value(promotion_id)}'"
+                        f"{mlflow_filter_literal(promotion_id)}"
                     ),
                     max_results=_PAGE_SIZE,
                     page_token=page_token,
@@ -229,8 +231,9 @@ def _parse_identity(
     destination_experiment_id: str,
     run_id: str | None,
     model_version: str | None,
-) -> tuple[str, _ManifestIdentity]:
+) -> tuple[str, str, _ManifestIdentity]:
     attempt_id = tags.get(TAG_ATTEMPT_ID)
+    attempt_kind = tags.get(TAG_ATTEMPT_KIND)
     sha256 = tags.get(TAG_MANIFEST_SHA256)
     schema_text = tags.get(TAG_MANIFEST_SCHEMA_VERSION)
     package_version = tags.get(TAG_PACKAGE_VERSION)
@@ -254,6 +257,7 @@ def _parse_identity(
     if not (
         isinstance(attempt_id, str)
         and bool(attempt_id)
+        and attempt_kind in {"normal", "forced"}
         and isinstance(sha256, str)
         and _SHA256.fullmatch(sha256) is not None
         and valid_schema
@@ -269,7 +273,7 @@ def _parse_identity(
             run_id=run_id,
             model_version=model_version,
         )
-    return attempt_id, _ManifestIdentity(
+    return attempt_id, str(attempt_kind), _ManifestIdentity(
         sha256=sha256,
         schema_version=int(schema_text),
         package_version=package_version,
@@ -309,14 +313,16 @@ def _matching_objects(
                 run_id=run_id or None,
                 model_version=model_version or None,
             )
-        attempt_id, identity = _parse_identity(
+        attempt_id, attempt_kind, identity = _parse_identity(
             tags,
             destination_model_name=destination_model_name,
             destination_experiment_id=destination_experiment_id,
             run_id=run_id,
             model_version=model_version,
         )
-        matches.append(_RemoteObject(value, tags, attempt_id, identity))
+        matches.append(
+            _RemoteObject(value, tags, attempt_id, attempt_kind, identity)
+        )
     return matches
 
 
@@ -357,6 +363,7 @@ def _decision(
         run_id=run_id or None,
         model_version=model_version,
         attempt_id=selected.attempt_id if selected is not None else None,
+        attempt_kind=selected.attempt_kind if selected is not None else None,
         manifest_sha256=identity.sha256 if identity is not None else None,
         manifest_schema_version=(
             identity.schema_version if identity is not None else None
@@ -485,8 +492,19 @@ def decide_reconciliation(
                     )
                 )
 
-    if not force_new_version and ready:
-        selected = max(ready, key=lambda item: int(item.value.version))
+    requested_kind = "forced" if force_new_version else "normal"
+    reusable_ready = [item for item in ready if item.attempt_kind == "normal"]
+    resumable_pending = [
+        item for item in pending if item.attempt_kind == requested_kind
+    ]
+    resumable_runs = [
+        item for item in resumable_runs if item.attempt_kind == requested_kind
+    ]
+
+    if not force_new_version and reusable_ready:
+        selected = max(
+            reusable_ready, key=lambda item: int(item.value.version)
+        )
         return _decision(
             ReconciliationAction.REUSE_READY,
             identity=identity,
@@ -495,15 +513,15 @@ def decide_reconciliation(
             model_version=str(selected.value.version),
         )
 
-    if not force_new_version and len(pending) > 1:
+    if len(resumable_pending) > 1:
         raise _promotion_error(
             code=PromotionErrorCode.DESTINATION_CONFLICT,
             message="multiple pending destination model versions were found",
             destination_model_name=destination_model_name,
             destination_experiment_id=destination_experiment_id,
         )
-    if not force_new_version and pending:
-        selected = pending[0]
+    if resumable_pending:
+        selected = resumable_pending[0]
         return _decision(
             ReconciliationAction.RESUME_PENDING,
             identity=identity,
@@ -512,14 +530,14 @@ def decide_reconciliation(
             model_version=str(selected.value.version),
         )
 
-    if not force_new_version and len(resumable_runs) > 1:
+    if len(resumable_runs) > 1:
         raise _promotion_error(
             code=PromotionErrorCode.DESTINATION_CONFLICT,
             message="multiple verified destination runs lack a visible model version",
             destination_model_name=destination_model_name,
             destination_experiment_id=destination_experiment_id,
         )
-    if not force_new_version and resumable_runs:
+    if resumable_runs:
         # Registration owns create-issued/owner arbitration. These markers must
         # never turn a verified versionless run into a second default attempt.
         return _decision(

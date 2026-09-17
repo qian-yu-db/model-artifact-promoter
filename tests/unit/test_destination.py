@@ -1,5 +1,7 @@
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import pytest
 import requests
@@ -135,6 +137,16 @@ def test_complete_transfer_finishes_destination_run(bundle, destination_connecti
     destination_connection.mlflow_client.set_terminated.assert_called_once_with(
         "dst-run", status="FINISHED"
     )
+    assert all(
+        call.kwargs["synchronous"] is True
+        for call in destination_connection.mlflow_client.log_batch.call_args_list
+    )
+    destination_connection.mlflow_client.set_tag.assert_called_once_with(
+        "dst-run", TAG_TRANSFER_STATE, "VERIFIED", synchronous=True
+    )
+    destination_connection.mlflow_client.download_artifacts.assert_called_once_with(
+        "dst-run", "model", dst_path=ANY
+    )
 
 
 def test_partial_upload_marks_run_failed_and_preserves_cause(
@@ -212,6 +224,32 @@ def test_post_upload_checksum_mismatch_marks_failed(bundle, destination_connecti
     )
 
 
+def test_checksum_failure_is_marked_failed_even_if_stale_run_read_looks_finished(
+    bundle, destination_connection
+):
+    configure_created_run(destination_connection, "dst-run")
+    destination_connection.mlflow_client.get_run.return_value = (
+        destination_run_with_selected_metadata("dst-run", bundle)
+    )
+    destination_connection.mlflow_client.download_artifacts.return_value = str(
+        corrupt_copy(bundle)
+    )
+
+    with pytest.raises(PromotionError) as raised:
+        write_destination_run(
+            bundle=bundle,
+            connection=destination_connection,
+            experiment_id="dst-exp",
+            attempt_id="attempt-1",
+            forced=False,
+        )
+
+    assert raised.value.code is PromotionErrorCode.CHECKSUM_MISMATCH
+    destination_connection.mlflow_client.set_terminated.assert_called_with(
+        "dst-run", status="FAILED"
+    )
+
+
 def test_transient_upload_is_retried(bundle, destination_connection):
     configure_successful_transfer(destination_connection, bundle)
     destination_connection.mlflow_client.log_artifacts.side_effect = [
@@ -232,6 +270,107 @@ def test_transient_upload_is_retried(bundle, destination_connection):
     assert destination_connection.mlflow_client.log_artifacts.call_count == 2
 
 
+def test_transient_verification_download_is_retried(
+    bundle, destination_connection
+):
+    configure_successful_transfer(destination_connection, bundle)
+    destination_connection.mlflow_client.download_artifacts.side_effect = [
+        requests.ConnectionError("temporary verification download failure"),
+        str(bundle.model_dir),
+    ]
+
+    result = write_destination_run(
+        bundle=bundle,
+        connection=destination_connection,
+        experiment_id="dst-exp",
+        attempt_id="attempt-1",
+        forced=False,
+        retry_policy=RetryPolicy(max_attempts=2, max_elapsed_seconds=10),
+        sleep=lambda delay: None,
+    )
+
+    assert result.run_id == "dst-run"
+    assert destination_connection.mlflow_client.download_artifacts.call_count == 2
+
+
+def test_exhausted_transient_verification_download_remains_retryable(
+    bundle, destination_connection
+):
+    configure_created_run(destination_connection, "dst-run")
+    destination_connection.mlflow_client.get_run.return_value = (
+        destination_run_with_selected_metadata("dst-run", bundle)
+    )
+    error = requests.ConnectionError("verification download unavailable")
+    destination_connection.mlflow_client.download_artifacts.side_effect = error
+
+    with pytest.raises(PromotionError) as raised:
+        write_destination_run(
+            bundle=bundle,
+            connection=destination_connection,
+            experiment_id="dst-exp",
+            attempt_id="attempt-1",
+            forced=False,
+            retry_policy=RetryPolicy(max_attempts=1, max_elapsed_seconds=10),
+            sleep=lambda delay: None,
+        )
+
+    assert raised.value.code is PromotionErrorCode.ARTIFACT_DOWNLOAD_FAILED
+    assert raised.value.retryable is True
+    assert raised.value.cause is error
+
+
+def test_verification_download_uses_and_removes_an_owned_directory(
+    bundle, destination_connection
+):
+    configure_successful_transfer(destination_connection, bundle)
+    observed = {}
+
+    def download_artifacts(run_id, artifact_path, *, dst_path):
+        observed["root"] = Path(dst_path)
+        copied = Path(dst_path) / "model"
+        shutil.copytree(bundle.model_dir, copied)
+        return str(copied)
+
+    destination_connection.mlflow_client.download_artifacts.side_effect = (
+        download_artifacts
+    )
+
+    write_destination_run(
+        bundle=bundle,
+        connection=destination_connection,
+        experiment_id="dst-exp",
+        attempt_id="attempt-1",
+        forced=False,
+    )
+
+    assert not observed["root"].exists()
+
+
+def test_ambiguous_finish_response_is_reconciled_before_failing_run(
+    bundle, destination_connection
+):
+    configure_successful_transfer(destination_connection, bundle)
+    destination_connection.mlflow_client.set_terminated.side_effect = (
+        requests.ConnectionError("finish response lost")
+    )
+
+    result = write_destination_run(
+        bundle=bundle,
+        connection=destination_connection,
+        experiment_id="dst-exp",
+        attempt_id="attempt-1",
+        forced=False,
+        retry_policy=RetryPolicy(max_attempts=1, max_elapsed_seconds=10),
+        sleep=lambda delay: None,
+    )
+
+    assert result.run_id == "dst-run"
+    assert all(
+        call.kwargs.get("status") != "FAILED"
+        for call in destination_connection.mlflow_client.set_terminated.call_args_list
+    )
+
+
 def test_ambiguous_run_create_reconciles_without_second_create(
     bundle, destination_connection
 ):
@@ -240,6 +379,7 @@ def test_ambiguous_run_create_reconciles_without_second_create(
     client.search_runs.return_value = [
         destination_run_with_selected_metadata("dst-run", bundle)
     ]
+    client.get_run.return_value = client.search_runs.return_value[0]
     client.download_artifacts.return_value = str(bundle.model_dir)
 
     result = write_destination_run(
@@ -334,8 +474,29 @@ def test_verify_destination_run_rechecks_metadata_provenance_and_artifacts(
     assert result.run_id == "dst-run"
     assert result.attempt_id == "attempt-1"
     destination_connection.mlflow_client.download_artifacts.assert_called_once_with(
-        "dst-run", "model"
+        "dst-run", "model", dst_path=ANY
     )
+
+
+def test_verify_destination_run_retries_transient_safe_reads(
+    bundle, destination_connection
+):
+    configure_successful_transfer(destination_connection, bundle)
+    run = destination_run_with_selected_metadata("dst-run", bundle)
+    destination_connection.mlflow_client.get_run.side_effect = [
+        requests.ConnectionError("temporary run read failure"),
+        run,
+    ]
+
+    result = verify_destination_run(
+        bundle=bundle,
+        connection=destination_connection,
+        run_id="dst-run",
+        sleep=lambda delay: None,
+    )
+
+    assert result.run_id == "dst-run"
+    assert destination_connection.mlflow_client.get_run.call_count == 2
 
 
 def test_missing_model_is_created_with_source_description(bundle, destination_connection):
@@ -371,6 +532,26 @@ def test_existing_model_is_not_updated(bundle, destination_connection):
     destination_connection.mlflow_client.update_registered_model.assert_not_called()
 
 
+def test_registered_model_lookup_retries_transient_read(
+    bundle, destination_connection
+):
+    client = destination_connection.mlflow_client
+    client.get_registered_model.side_effect = [
+        requests.ConnectionError("temporary registered-model read failure"),
+        existing_model("Destination-owned"),
+    ]
+
+    result = ensure_registered_model(
+        bundle=bundle,
+        connection=destination_connection,
+        model_name="prod.ml.churn",
+        sleep=lambda delay: None,
+    )
+
+    assert result.description == "Destination-owned"
+    assert client.get_registered_model.call_count == 2
+
+
 def test_model_create_race_rereads_winner(bundle, destination_connection):
     client = destination_connection.mlflow_client
     client.get_registered_model.side_effect = [
@@ -404,6 +585,8 @@ def test_transient_model_reread_after_successful_create_is_retryable(
             bundle=bundle,
             connection=destination_connection,
             model_name="prod.ml.churn",
+            retry_policy=RetryPolicy(max_attempts=1, max_elapsed_seconds=10),
+            sleep=lambda delay: None,
         )
 
     assert raised.value.retryable is True

@@ -2,12 +2,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from databricks.sdk.errors import NotFound
 
 from model_artifact_promoter.errors import PromotionError, PromotionErrorCode, PromotionPhase
 from model_artifact_promoter.models import PromotionRequest
 from model_artifact_promoter.connections import WorkspaceConnection
 from model_artifact_promoter.preflight import run_preflight
+from model_artifact_promoter.retry import RetryPolicy
 from tests.unit.fakes import (
     mlflow_http_error,
     mlflow_not_found_error,
@@ -121,3 +123,74 @@ def test_destination_version_probe_uses_exact_model_name(promotion_request, conn
     connections.destination.mlflow_client.search_model_versions.assert_called_once_with(
         "name = 'prod.ml.churn'"
     )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_filter"),
+    [
+        ("prod.ml.customer's_churn", 'name = "prod.ml.customer\'s_churn"'),
+        (r"prod.ml.customer\churn", r"name = 'prod.ml.customer\churn'"),
+    ],
+)
+def test_destination_version_probe_uses_a_grammar_safe_literal(
+    promotion_request, connections, model_name, expected_filter
+):
+    request = promotion_request.__class__(
+        source_model_name=promotion_request.source_model_name,
+        source_model_version=promotion_request.source_model_version,
+        destination_model_name=model_name,
+        destination_experiment_name=promotion_request.destination_experiment_name,
+    )
+    connections.destination.mlflow_client.get_experiment_by_name.return_value = (
+        SimpleNamespace(experiment_id="existing-exp")
+    )
+
+    run_preflight(request, connections.source, connections.destination)
+
+    connections.destination.mlflow_client.search_model_versions.assert_called_once_with(
+        expected_filter
+    )
+
+
+def test_transient_preflight_read_is_retried(promotion_request, connections):
+    connections.source.mlflow_client.get_registered_model.side_effect = [
+        requests.ConnectionError("temporary source read failure"),
+        SimpleNamespace(name=promotion_request.source_model_name),
+    ]
+    connections.destination.mlflow_client.get_experiment_by_name.return_value = (
+        SimpleNamespace(experiment_id="existing-exp")
+    )
+
+    context = run_preflight(
+        promotion_request,
+        connections.source,
+        connections.destination,
+        sleep=lambda delay: None,
+    )
+
+    assert context.destination_experiment_id == "existing-exp"
+    assert connections.source.mlflow_client.get_registered_model.call_count == 2
+
+
+def test_ambiguous_experiment_create_is_reconciled_without_second_create(
+    promotion_request, connections
+):
+    client = connections.destination.mlflow_client
+    client.get_experiment_by_name.side_effect = [
+        None,
+        SimpleNamespace(experiment_id="created-exp"),
+    ]
+    client.create_experiment.side_effect = requests.ConnectionError(
+        "create response lost"
+    )
+
+    context = run_preflight(
+        promotion_request,
+        connections.source,
+        connections.destination,
+        retry_policy=RetryPolicy(max_attempts=1, max_elapsed_seconds=10),
+        sleep=lambda delay: None,
+    )
+
+    assert context.destination_experiment_id == "created-exp"
+    client.create_experiment.assert_called_once()

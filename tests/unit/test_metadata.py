@@ -13,6 +13,7 @@ from model_artifact_promoter.metadata import (
     select_metadata,
 )
 from model_artifact_promoter.models import MetadataSelection
+from model_artifact_promoter.provenance import PARAM_REGISTRATION_CREATE_OWNER
 
 
 def source_entities():
@@ -108,6 +109,38 @@ def test_all_user_defined_filters_protected_tags_and_fetches_every_history():
     assert selected.run_tags == {"team": "risk"}
     assert selected.model_version_tags == {"ticket": "CHG-7"}
     assert client.get_metric_history.call_count == 2
+
+
+def test_chained_promotion_excludes_internal_registration_owner_parameter():
+    client = MagicMock()
+    run, registered_model, model_version = source_entities()
+    run.data.params[PARAM_REGISTRATION_CREATE_OWNER] = "prior-owner-token"
+
+    selected = select_metadata(
+        client,
+        run,
+        registered_model,
+        model_version,
+        MetadataSelection.all_user_defined(),
+    )
+
+    assert PARAM_REGISTRATION_CREATE_OWNER not in selected.params
+
+
+def test_internal_registration_owner_parameter_cannot_be_allowlisted():
+    run, registered_model, model_version = source_entities()
+    run.data.params[PARAM_REGISTRATION_CREATE_OWNER] = "prior-owner-token"
+
+    with pytest.raises(ValueError, match="protected parameter"):
+        select_metadata(
+            MagicMock(),
+            run,
+            registered_model,
+            model_version,
+            MetadataSelection.allowlisted(
+                parameter_keys=(PARAM_REGISTRATION_CREATE_OWNER,)
+            ),
+        )
 
 
 def test_allowlisted_histories_are_sorted_and_keep_duplicate_points():

@@ -131,3 +131,55 @@ def test_non_finite_or_inappropriate_numeric_policy_values_are_rejected(field, v
 def test_non_numeric_policy_values_are_rejected(field, value):
     with pytest.raises(ValueError):
         RetryPolicy(**{field: value})
+
+
+def test_elapsed_budget_stops_before_an_over_budget_sleep():
+    calls = 0
+    sleeps = []
+
+    def operation():
+        nonlocal calls
+        calls += 1
+        raise requests.ConnectionError("offline")
+
+    with pytest.raises(requests.ConnectionError, match="offline"):
+        call_with_retry(
+            operation,
+            policy=RetryPolicy(
+                max_attempts=5,
+                max_elapsed_seconds=1,
+                base_delay=2,
+                max_delay=4,
+            ),
+            sleep=sleeps.append,
+            monotonic=lambda: 0,
+            random_value=lambda: 0,
+        )
+
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_max_delay_caps_jitter_on_later_attempts():
+    outcomes = [
+        requests.ConnectionError("first"),
+        requests.ConnectionError("second"),
+        "ok",
+    ]
+    sleeps = []
+
+    result = call_with_retry(
+        lambda: raise_or_return(outcomes.pop(0)),
+        policy=RetryPolicy(
+            max_attempts=3,
+            max_elapsed_seconds=30,
+            base_delay=2,
+            max_delay=3,
+        ),
+        sleep=sleeps.append,
+        monotonic=lambda: 0,
+        random_value=lambda: 1,
+    )
+
+    assert result == "ok"
+    assert sleeps == [pytest.approx(2.4), 3]

@@ -131,7 +131,10 @@ descriptions. `MetadataSelection.all_user_defined()` is an explicit opt-in to
 copy all user-defined parameters, complete metric histories, run tags, and
 model-version tags. Protected `mlflow.`, `databricks.`, and
 `model_artifact_promoter.` tags are never copied; aliases and stages are also
-not copied.
+not copied. The internal
+`model_artifact_promoter.registration_create_owner` run parameter is likewise
+never copied and cannot be allowlisted, so a promoted model can safely be used
+as the source of a later promotion.
 
 ## Promote with injected clients
 

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import time
 from typing import Callable, TypeVar
 
 from databricks.sdk.errors import (
@@ -12,6 +13,13 @@ from databricks.sdk.errors import (
 from .connections import WorkspaceConnection, normalize_host
 from .errors import PartialResources, PromotionError, PromotionErrorCode, PromotionPhase
 from .models import PromotionRequest
+from .filters import mlflow_filter_literal
+from .retry import (
+    DEFAULT_RETRY_POLICY,
+    RetryPolicy,
+    call_with_retry,
+    is_transient_exception,
+)
 
 
 @dataclass(frozen=True)
@@ -72,12 +80,14 @@ def _promotion_error(
     source_identity: WorkspaceIdentity | None,
     destination_identity: WorkspaceIdentity | None,
     cause: Exception,
+    *,
+    retryable: bool = False,
 ) -> PromotionError:
     return PromotionError(
         code=code,
         phase=PromotionPhase.PREFLIGHT,
         message=message,
-        retryable=False,
+        retryable=retryable,
         resources=_resources(request, source_identity, destination_identity),
         cause=cause,
     )
@@ -91,8 +101,18 @@ def _call(
     destination_identity: WorkspaceIdentity | None,
     missing_code: PromotionErrorCode | None = None,
     action: str,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
+    safe_to_retry: bool = True,
+    preserve_transient: bool = False,
 ) -> _Result:
     try:
+        if safe_to_retry:
+            return call_with_retry(
+                operation,
+                policy=retry_policy,
+                sleep=sleep,
+            )
         return operation()
     except PromotionError:
         raise
@@ -125,7 +145,19 @@ def _call(
                 destination_identity,
                 error,
             ) from error
-        raise
+        if status in {404, 409}:
+            raise
+        if preserve_transient and is_transient_exception(error):
+            raise
+        raise _promotion_error(
+            PromotionErrorCode.UNEXPECTED_ERROR,
+            f"unexpected failure while {action}",
+            request,
+            source_identity,
+            destination_identity,
+            error,
+            retryable=is_transient_exception(error),
+        ) from error
 
 
 def _probe_identity(
@@ -135,6 +167,8 @@ def _probe_identity(
     source_identity: WorkspaceIdentity | None,
     destination_identity: WorkspaceIdentity | None,
     label: str,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
 ) -> WorkspaceIdentity:
     _call(
         connection.workspace_client.current_user.me,
@@ -142,6 +176,8 @@ def _probe_identity(
         source_identity=source_identity,
         destination_identity=destination_identity,
         action=f"probing the {label} workspace identity",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     workspace_id = _call(
         connection.workspace_client.get_workspace_id,
@@ -149,6 +185,8 @@ def _probe_identity(
         source_identity=source_identity,
         destination_identity=destination_identity,
         action=f"reading the {label} workspace ID",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     _call(
         lambda: connection.mlflow_client.search_experiments(max_results=1),
@@ -156,6 +194,8 @@ def _probe_identity(
         source_identity=source_identity,
         destination_identity=destination_identity,
         action=f"probing the {label} MLflow tracking service",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     host = normalize_host(connection.workspace_client.config.host)
     return WorkspaceIdentity(workspace_id=workspace_id, host=host)
@@ -166,6 +206,8 @@ def _destination_experiment_id(
     destination: WorkspaceConnection,
     source_identity: WorkspaceIdentity,
     destination_identity: WorkspaceIdentity,
+    retry_policy: RetryPolicy,
+    sleep: Callable[[float], None],
 ) -> str:
     existing = _call(
         lambda: destination.mlflow_client.get_experiment_by_name(
@@ -175,6 +217,8 @@ def _destination_experiment_id(
         source_identity=source_identity,
         destination_identity=destination_identity,
         action="looking up the destination experiment",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     if existing is not None:
         return existing.experiment_id
@@ -187,6 +231,9 @@ def _destination_experiment_id(
             source_identity=source_identity,
             destination_identity=destination_identity,
             action="creating the destination experiment parent directory",
+            retry_policy=retry_policy,
+            sleep=sleep,
+            safe_to_retry=False,
         )
     try:
         return _call(
@@ -197,9 +244,14 @@ def _destination_experiment_id(
             source_identity=source_identity,
             destination_identity=destination_identity,
             action="creating the destination experiment",
+            retry_policy=retry_policy,
+            sleep=sleep,
+            safe_to_retry=False,
+            preserve_transient=True,
         )
     except Exception as error:
-        if _status_code(error) != 409:
+        ambiguous_create = _status_code(error) == 409 or is_transient_exception(error)
+        if not ambiguous_create:
             raise
         winner = _call(
             lambda: destination.mlflow_client.get_experiment_by_name(
@@ -209,9 +261,21 @@ def _destination_experiment_id(
             source_identity=source_identity,
             destination_identity=destination_identity,
             action="re-reading the destination experiment after a create race",
+            retry_policy=retry_policy,
+            sleep=sleep,
         )
         if winner is not None:
             return winner.experiment_id
+        if is_transient_exception(error):
+            raise _promotion_error(
+                PromotionErrorCode.UNEXPECTED_ERROR,
+                "destination experiment creation was ambiguous and no winner is visible",
+                request,
+                source_identity,
+                destination_identity,
+                error,
+                retryable=True,
+            ) from error
         raise
 
 
@@ -219,6 +283,9 @@ def run_preflight(
     request: PromotionRequest,
     source: WorkspaceConnection,
     destination: WorkspaceConnection,
+    *,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> PreflightContext:
     """Verify both explicitly supplied workspaces before any destination writes."""
     source_identity = _probe_identity(
@@ -227,6 +294,8 @@ def run_preflight(
         source_identity=None,
         destination_identity=None,
         label="source",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     destination_identity = _probe_identity(
         destination,
@@ -234,6 +303,8 @@ def run_preflight(
         source_identity=source_identity,
         destination_identity=None,
         label="destination",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
 
     _call(
@@ -243,16 +314,20 @@ def run_preflight(
         destination_identity=destination_identity,
         missing_code=PromotionErrorCode.SOURCE_NOT_FOUND,
         action="reading the source registered model",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     try:
         _call(
             lambda: destination.mlflow_client.search_model_versions(
-                f"name = '{request.destination_model_name}'"
+                f"name = {mlflow_filter_literal(request.destination_model_name)}"
             ),
             request=request,
             source_identity=source_identity,
             destination_identity=destination_identity,
             action="probing the destination registered model",
+            retry_policy=retry_policy,
+            sleep=sleep,
         )
     except Exception as error:
         if _status_code(error) != 404:
@@ -266,6 +341,8 @@ def run_preflight(
         destination_identity=destination_identity,
         missing_code=PromotionErrorCode.DESTINATION_NAMESPACE_NOT_FOUND,
         action="reading the destination catalog",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     _call(
         lambda: destination.workspace_client.schemas.get(
@@ -276,6 +353,8 @@ def run_preflight(
         destination_identity=destination_identity,
         missing_code=PromotionErrorCode.DESTINATION_NAMESPACE_NOT_FOUND,
         action="reading the destination schema",
+        retry_policy=retry_policy,
+        sleep=sleep,
     )
     return PreflightContext(
         source_identity=source_identity,
@@ -283,6 +362,11 @@ def run_preflight(
         destination_catalog=destination_catalog,
         destination_schema=destination_schema,
         destination_experiment_id=_destination_experiment_id(
-            request, destination, source_identity, destination_identity
+            request,
+            destination,
+            source_identity,
+            destination_identity,
+            retry_policy,
+            sleep,
         ),
     )
