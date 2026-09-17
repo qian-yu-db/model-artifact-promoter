@@ -141,10 +141,21 @@ Callers that construct clients themselves can inject an aligned
 ```python
 from databricks.sdk import WorkspaceClient
 from mlflow import MlflowClient
-from model_artifact_promoter import WorkspaceConnection, promote_model_version
+from model_artifact_promoter import (
+    PromotionRequest,
+    WorkspaceConnection,
+    promote_model_version,
+)
 
 source_profile = "source-sp"
 destination_profile = "destination-sp"
+
+request = PromotionRequest(
+    source_model_name="dev_catalog.ml.customer_churn",
+    source_model_version=5,
+    destination_model_name="prod_catalog.ml.customer_churn",
+    destination_experiment_name="/Shared/promotions/customer_churn",
+)
 
 source = WorkspaceConnection.from_clients(
     mlflow_client=MlflowClient(
