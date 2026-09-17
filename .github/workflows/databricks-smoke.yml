@@ -1,0 +1,87 @@
+name: Databricks smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-service-principal:
+        description: Run the OAuth M2M service-principal smoke test
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: model-artifact-promoter-smoke
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  user-auth-smoke:
+    runs-on: ubuntu-latest
+    environment: databricks-smoke
+    env:
+      DATABRICKS_CONFIG_FILE: ${{ runner.temp }}/databrickscfg
+      MAP_SOURCE_PROFILE: source-test
+      MAP_DESTINATION_PROFILE: destination-test
+      MAP_SOURCE_HOST: ${{ secrets.MAP_SOURCE_HOST }}
+      MAP_SOURCE_TOKEN: ${{ secrets.MAP_SOURCE_TOKEN }}
+      MAP_DESTINATION_HOST: ${{ secrets.MAP_DESTINATION_HOST }}
+      MAP_DESTINATION_TOKEN: ${{ secrets.MAP_DESTINATION_TOKEN }}
+      MAP_SOURCE_NAMESPACE: ${{ secrets.MAP_SOURCE_NAMESPACE }}
+      MAP_DESTINATION_NAMESPACE: ${{ secrets.MAP_DESTINATION_NAMESPACE }}
+      MAP_DESTINATION_EXPERIMENT_ROOT: ${{ secrets.MAP_DESTINATION_EXPERIMENT_ROOT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[test]"
+      - name: Validate explicit configuration
+        run: |
+          test -n "$MAP_SOURCE_HOST"
+          test -n "$MAP_SOURCE_TOKEN"
+          test -n "$MAP_DESTINATION_HOST"
+          test -n "$MAP_DESTINATION_TOKEN"
+          test -n "$MAP_SOURCE_NAMESPACE"
+          test -n "$MAP_DESTINATION_NAMESPACE"
+          test -n "$MAP_DESTINATION_EXPERIMENT_ROOT"
+      - run: python tests/integration/write_test_profiles.py --auth token --output "$DATABRICKS_CONFIG_FILE"
+      - run: python -m pytest tests/integration/test_databricks_promotion.py -m databricks -v
+
+  service-principal-smoke:
+    if: ${{ inputs.run-service-principal }}
+    runs-on: ubuntu-latest
+    environment: databricks-smoke
+    env:
+      DATABRICKS_CONFIG_FILE: ${{ runner.temp }}/databrickscfg
+      MAP_SP_SOURCE_PROFILE: source-test
+      MAP_SP_DESTINATION_PROFILE: destination-test
+      MAP_SOURCE_HOST: ${{ secrets.MAP_SP_SOURCE_HOST }}
+      MAP_SOURCE_CLIENT_ID: ${{ secrets.MAP_SP_SOURCE_CLIENT_ID }}
+      MAP_SOURCE_CLIENT_SECRET: ${{ secrets.MAP_SP_SOURCE_CLIENT_SECRET }}
+      MAP_DESTINATION_HOST: ${{ secrets.MAP_SP_DESTINATION_HOST }}
+      MAP_DESTINATION_CLIENT_ID: ${{ secrets.MAP_SP_DESTINATION_CLIENT_ID }}
+      MAP_DESTINATION_CLIENT_SECRET: ${{ secrets.MAP_SP_DESTINATION_CLIENT_SECRET }}
+      MAP_SP_SOURCE_NAMESPACE: ${{ secrets.MAP_SP_SOURCE_NAMESPACE }}
+      MAP_SP_DESTINATION_NAMESPACE: ${{ secrets.MAP_SP_DESTINATION_NAMESPACE }}
+      MAP_SP_DESTINATION_EXPERIMENT_ROOT: ${{ secrets.MAP_SP_DESTINATION_EXPERIMENT_ROOT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[test]"
+      - name: Validate explicit configuration
+        run: |
+          test -n "$MAP_SOURCE_HOST"
+          test -n "$MAP_SOURCE_CLIENT_ID"
+          test -n "$MAP_SOURCE_CLIENT_SECRET"
+          test -n "$MAP_DESTINATION_HOST"
+          test -n "$MAP_DESTINATION_CLIENT_ID"
+          test -n "$MAP_DESTINATION_CLIENT_SECRET"
+          test -n "$MAP_SP_SOURCE_NAMESPACE"
+          test -n "$MAP_SP_DESTINATION_NAMESPACE"
+          test -n "$MAP_SP_DESTINATION_EXPERIMENT_ROOT"
+      - run: python tests/integration/write_test_profiles.py --auth oauth-m2m --output "$DATABRICKS_CONFIG_FILE"
+      - run: python -m pytest tests/integration/test_service_principal.py -m "databricks and service_principal" -v
