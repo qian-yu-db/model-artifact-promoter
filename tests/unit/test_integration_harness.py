@@ -92,12 +92,14 @@ def test_partial_failure_recovers_missing_experiment_and_run_ids_by_exact_name()
     )
 
 
-def test_partial_failure_recovers_missing_model_version_by_exact_model_name():
+def test_partial_failure_ignores_error_ids_and_records_only_exact_lookup_results():
     fixture, owned, client = _live_fixture()
     client.get_experiment_by_name.return_value = SimpleNamespace(
-        experiment_id="known-experiment"
+        experiment_id="exact-experiment"
     )
-    client.search_runs.return_value = []
+    client.search_runs.return_value = [
+        SimpleNamespace(info=SimpleNamespace(run_id="exact-experiment-run"))
+    ]
     client.get_registered_model.return_value = SimpleNamespace(
         name=fixture.request.destination_model_name
     )
@@ -105,8 +107,9 @@ def test_partial_failure_recovers_missing_model_version_by_exact_model_name():
         SimpleNamespace(version="3", run_id="version-run")
     ]
     error = _registration_error(
-        destination_experiment_id="known-experiment",
-        destination_run_id="partial-run",
+        destination_experiment_id="foreign-error-experiment",
+        destination_run_id="foreign-error-run",
+        destination_model_version="999",
     )
 
     fixture._record_partial(error, fixture.request)
@@ -118,8 +121,11 @@ def test_partial_failure_recovers_missing_model_version_by_exact_model_name():
         (fixture.request.destination_model_name, "3")
     }
     assert owned.run_ids["destination"] == {
-        "partial-run": fixture.request.destination_model_name,
+        "exact-experiment-run": fixture.request.destination_experiment_name,
         "version-run": fixture.request.destination_model_name,
+    }
+    assert owned.experiment_ids["destination"] == {
+        "exact-experiment": fixture.request.destination_experiment_name
     }
     client.get_registered_model.assert_called_once_with(
         fixture.request.destination_model_name

@@ -586,27 +586,9 @@ class LiveFixture:
             if page_token is None:
                 return
 
-    def _record_partial(self, error: PromotionError, request: PromotionRequest) -> None:
-        resources = error.resources
-        if resources.destination_experiment_id is not None:
-            self.owned.record_experiment(
-                "destination",
-                resources.destination_experiment_id,
-                request.destination_experiment_name,
-            )
-        if resources.destination_run_id is not None:
-            self.owned.record_run(
-                "destination",
-                resources.destination_run_id,
-                request.destination_model_name,
-            )
-        if resources.destination_model_version is not None:
-            self.owned.record_model("destination", request.destination_model_name)
-            self.owned.record_version(
-                "destination",
-                request.destination_model_name,
-                resources.destination_model_version,
-            )
+    def _record_partial(
+        self, _error: PromotionError, request: PromotionRequest
+    ) -> None:
         self._reconcile_exact_destination_ownership(request)
 
     def promote(
