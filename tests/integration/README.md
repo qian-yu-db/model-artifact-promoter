@@ -4,6 +4,8 @@ These tests create real MLflow experiments, runs, Unity Catalog registered
 models, and model versions in two Databricks workspaces. They never select a
 profile implicitly: there is no `DEFAULT` fallback. Keep the source and
 destination profiles, namespaces, and destination experiment root explicit.
+The profile gate also rejects source and destination profiles that resolve to
+the same workspace ID.
 
 ## Local user-profile run
 

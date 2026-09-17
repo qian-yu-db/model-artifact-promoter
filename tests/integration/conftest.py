@@ -114,6 +114,27 @@ class LiveConnections:
     destination: WorkspaceConnection
 
 
+def _live_connections_from_profiles(
+    config: LiveConfig,
+    *,
+    kind: str,
+) -> LiveConnections:
+    connections = LiveConnections(
+        source=WorkspaceConnection.from_profile(config.source_profile),
+        destination=WorkspaceConnection.from_profile(config.destination_profile),
+    )
+    source_workspace_id = connections.source.workspace_client.get_workspace_id()
+    destination_workspace_id = (
+        connections.destination.workspace_client.get_workspace_id()
+    )
+    if source_workspace_id == destination_workspace_id:
+        pytest.fail(
+            f"{kind} source and destination profiles must resolve to "
+            "different workspaces"
+        )
+    return connections
+
+
 def _validate_namespaces(values: dict[str, str], names: tuple[str, str]) -> None:
     for name in names:
         if len(values[name].split(".")) != 2:
@@ -132,11 +153,9 @@ def live_config():
 
 @pytest.fixture(scope="session")
 def live_connections(live_config):
-    return LiveConnections(
-        source=WorkspaceConnection.from_profile(live_config.source_profile),
-        destination=WorkspaceConnection.from_profile(
-            live_config.destination_profile
-        ),
+    return _live_connections_from_profiles(
+        live_config,
+        kind="user-profile",
     )
 
 
@@ -152,11 +171,9 @@ def sp_live_config():
 
 @pytest.fixture(scope="session")
 def sp_live_connections(sp_live_config):
-    return LiveConnections(
-        source=WorkspaceConnection.from_profile(sp_live_config.source_profile),
-        destination=WorkspaceConnection.from_profile(
-            sp_live_config.destination_profile
-        ),
+    return _live_connections_from_profiles(
+        sp_live_config,
+        kind="service-principal",
     )
 
 
@@ -499,6 +516,76 @@ class LiveFixture:
             result.destination.model_version,
         )
 
+    def _reconcile_exact_destination_ownership(
+        self, request: PromotionRequest
+    ) -> None:
+        client = self.destination_client
+        try:
+            experiment = client.get_experiment_by_name(
+                request.destination_experiment_name
+            )
+        except Exception:
+            experiment = None
+        if experiment is not None:
+            experiment_id = str(experiment.experiment_id)
+            self.owned.record_experiment(
+                "destination",
+                experiment_id,
+                request.destination_experiment_name,
+            )
+            try:
+                runs = list(client.search_runs(experiment_ids=[experiment_id]))
+            except Exception:
+                runs = []
+            for run in runs:
+                self.owned.record_run(
+                    "destination",
+                    str(run.info.run_id),
+                    request.destination_experiment_name,
+                )
+
+        try:
+            registered_model = client.get_registered_model(
+                request.destination_model_name
+            )
+        except Exception:
+            registered_model = None
+        if registered_model is None:
+            return
+
+        self.owned.record_model("destination", request.destination_model_name)
+        escaped_name = request.destination_model_name.replace("\\", "\\\\").replace(
+            "'", "\\'"
+        )
+        page_token: str | None = None
+        while True:
+            try:
+                versions = client.search_model_versions(
+                    filter_string=f"name = '{escaped_name}'",
+                    max_results=100,
+                    page_token=page_token,
+                )
+            except Exception:
+                return
+            for version in versions:
+                model_version = str(version.version)
+                self.owned.record_version(
+                    "destination",
+                    request.destination_model_name,
+                    model_version,
+                )
+                run_id = getattr(version, "run_id", None)
+                if run_id:
+                    self.owned.record_run(
+                        "destination",
+                        str(run_id),
+                        request.destination_model_name,
+                    )
+            token = getattr(versions, "token", None)
+            page_token = token if isinstance(token, str) and token else None
+            if page_token is None:
+                return
+
     def _record_partial(self, error: PromotionError, request: PromotionRequest) -> None:
         resources = error.resources
         if resources.destination_experiment_id is not None:
@@ -520,6 +607,7 @@ class LiveFixture:
                 request.destination_model_name,
                 resources.destination_model_version,
             )
+        self._reconcile_exact_destination_ownership(request)
 
     def promote(
         self,
