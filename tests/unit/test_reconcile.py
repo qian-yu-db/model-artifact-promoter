@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import model_artifact_promoter.reconcile as reconcile_module
 from model_artifact_promoter.errors import PromotionError, PromotionErrorCode
 from model_artifact_promoter.provenance import (
     TAG_ATTEMPT_ID,
@@ -281,7 +282,7 @@ def test_incomplete_or_invalid_identity_is_a_conflict(
     assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
 
 
-def test_running_incomplete_run_is_reported_and_best_effort_failed(
+def test_reconciliation_discovery_reports_running_attempt_without_mutation(
     destination_connection,
 ):
     destination_connection.mlflow_client.search_model_versions.return_value = []
@@ -294,12 +295,11 @@ def test_running_incomplete_run_is_reported_and_best_effort_failed(
     assert decision.action is ReconciliationAction.START_NEW
     assert decision.prior_attempts[0].run_id == "run-3"
     assert decision.prior_attempts[0].status == "UPLOADING"
-    destination_connection.mlflow_client.set_terminated.assert_called_once_with(
-        "run-3", status="FAILED"
-    )
+    assert decision.stale_run_ids == ("run-3",)
+    destination_connection.mlflow_client.set_terminated.assert_not_called()
 
 
-def test_failure_to_mark_incomplete_run_does_not_hide_prior_attempt(
+def test_stale_run_finalization_failure_does_not_hide_prior_attempt(
     destination_connection,
 ):
     destination_connection.mlflow_client.search_model_versions.return_value = []
@@ -311,12 +311,15 @@ def test_failure_to_mark_incomplete_run_does_not_hide_prior_attempt(
     )
 
     decision = decide(destination_connection)
+    reconcile_module.finalize_stale_running_runs(
+        destination_connection, decision.stale_run_ids
+    )
 
     assert decision.action is ReconciliationAction.START_NEW
     assert decision.prior_attempts[0].run_id == "run-3"
 
 
-def test_running_run_for_failed_version_is_best_effort_failed(
+def test_stale_running_run_for_failed_version_is_best_effort_finalized(
     destination_connection,
 ):
     destination_connection.mlflow_client.search_model_versions.return_value = [
@@ -327,6 +330,9 @@ def test_running_run_for_failed_version_is_best_effort_failed(
     ]
 
     decision = decide(destination_connection)
+    reconcile_module.finalize_stale_running_runs(
+        destination_connection, decision.stale_run_ids
+    )
 
     assert decision.action is ReconciliationAction.START_NEW
     assert len(decision.prior_attempts) == 1

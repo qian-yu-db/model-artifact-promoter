@@ -51,6 +51,7 @@ class ReconciliationDecision:
     manifest_package_version: str | None = None
     manifest_created_at: str | None = None
     prior_attempts: tuple[PriorAttempt, ...] = ()
+    stale_run_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -343,6 +344,7 @@ def _decision(
     prior_attempts: list[PriorAttempt],
     selected: _RemoteObject | None = None,
     model_version: str | None = None,
+    stale_run_ids: tuple[str, ...] = (),
 ) -> ReconciliationDecision:
     run_id = None
     if selected is not None:
@@ -364,16 +366,15 @@ def _decision(
         ),
         manifest_created_at=identity.created_at if identity is not None else None,
         prior_attempts=tuple(prior_attempts),
+        stale_run_ids=stale_run_ids,
     )
 
 
-def _mark_running_runs_failed(
-    connection: WorkspaceConnection, runs: list[_RemoteObject]
+def finalize_stale_running_runs(
+    connection: WorkspaceConnection, stale_run_ids: tuple[str, ...]
 ) -> None:
-    for item in runs:
-        if str(getattr(item.value.info, "status", "")) != "RUNNING":
-            continue
-        run_id = str(item.value.info.run_id)
+    """Best-effort finalize stale runs after bundle identity is verified."""
+    for run_id in stale_run_ids:
         try:
             call_with_retry(
                 lambda run_id=run_id: connection.mlflow_client.set_terminated(
@@ -528,9 +529,14 @@ def decide_reconciliation(
             selected=resumable_runs[0],
         )
 
-    _mark_running_runs_failed(connection, incomplete_runs)
+    stale_run_ids = tuple(
+        str(item.value.info.run_id)
+        for item in incomplete_runs
+        if str(getattr(item.value.info, "status", "")) == "RUNNING"
+    )
     return _decision(
         ReconciliationAction.START_NEW,
         identity=identity,
         prior_attempts=prior_attempts,
+        stale_run_ids=stale_run_ids,
     )

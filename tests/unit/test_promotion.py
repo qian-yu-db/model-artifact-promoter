@@ -39,6 +39,7 @@ class RuntimeFakes:
     create_bundle_kwargs: dict = field(default_factory=dict)
     last_bundle_root: Path | None = None
     raise_from_bundle: Exception | None = None
+    finalized_stale_run_ids: tuple[str, ...] | None = None
 
     @property
     def implicit_directory_exists_after_return(self):
@@ -136,6 +137,11 @@ class RuntimeFakes:
         monkeypatch.setattr(
             promotion_module, "verify_existing_ready_version", fake_reuse
         )
+        monkeypatch.setattr(
+            promotion_module,
+            "finalize_stale_running_runs",
+            self.finalize_stale_running_runs,
+        )
 
     def decide_reconciliation(self, **kwargs):
         self.calls.append("decide_reconciliation")
@@ -144,6 +150,10 @@ class RuntimeFakes:
     def download(self, *args, **kwargs):
         self.calls.append("download_source_artifact")
         return self.bundle.model_dir
+
+    def finalize_stale_running_runs(self, connection, stale_run_ids):
+        self.calls.append("finalize_stale_running_runs")
+        self.finalized_stale_run_ids = tuple(stale_run_ids)
 
 
 @pytest.fixture
@@ -350,6 +360,7 @@ def test_unsupported_reconciliation_schema_is_rejected_before_download(
     runtime_fakes.decision = dataclasses.replace(
         runtime_fakes.with_manifest_identity(ReconciliationAction.START_NEW),
         manifest_schema_version=2,
+        stale_run_ids=("stale-run",),
     )
     runtime_fakes.install(monkeypatch)
 
@@ -362,6 +373,7 @@ def test_unsupported_reconciliation_schema_is_rejected_before_download(
 
     assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
     assert "download_source_artifact" not in runtime_fakes.calls
+    assert "finalize_stale_running_runs" not in runtime_fakes.calls
 
 
 def test_remote_manifest_mismatch_prevents_destination_mutation(
@@ -370,6 +382,7 @@ def test_remote_manifest_mismatch_prevents_destination_mutation(
     runtime_fakes.decision = dataclasses.replace(
         runtime_fakes.with_manifest_identity(ReconciliationAction.START_NEW),
         manifest_sha256="0" * 64,
+        stale_run_ids=("stale-run",),
     )
     runtime_fakes.install(monkeypatch)
 
@@ -381,8 +394,54 @@ def test_remote_manifest_mismatch_prevents_destination_mutation(
         )
 
     assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
+    assert "finalize_stale_running_runs" not in runtime_fakes.calls
     assert runtime_fakes.created_run_count == 0
     assert runtime_fakes.created_version_count == 0
+
+
+def test_bundle_conflict_does_not_finalize_stale_runs(
+    monkeypatch, promotion_request, connections, runtime_fakes
+):
+    runtime_fakes.decision = dataclasses.replace(
+        runtime_fakes.with_manifest_identity(ReconciliationAction.START_NEW),
+        stale_run_ids=("stale-run",),
+    )
+    runtime_fakes.selected_metadata = dataclasses.replace(
+        runtime_fakes.selected_metadata,
+        params={"changed": "metadata"},
+    )
+    runtime_fakes.install(monkeypatch)
+
+    with pytest.raises(PromotionError) as raised:
+        promote_model_version(
+            promotion_request,
+            source=connections.source,
+            destination=connections.destination,
+        )
+
+    assert raised.value.code is PromotionErrorCode.DESTINATION_CONFLICT
+    assert "finalize_stale_running_runs" not in runtime_fakes.calls
+    assert runtime_fakes.created_run_count == 0
+
+
+def test_valid_start_new_finalizes_stale_runs_immediately_before_run_creation(
+    monkeypatch, promotion_request, connections, runtime_fakes
+):
+    runtime_fakes.decision = dataclasses.replace(
+        runtime_fakes.with_manifest_identity(ReconciliationAction.START_NEW),
+        stale_run_ids=("stale-run",),
+    )
+    runtime_fakes.install(monkeypatch)
+
+    promote_model_version(
+        promotion_request,
+        source=connections.source,
+        destination=connections.destination,
+    )
+
+    finalization_index = runtime_fakes.calls.index("finalize_stale_running_runs")
+    assert runtime_fakes.finalized_stale_run_ids == ("stale-run",)
+    assert runtime_fakes.calls[finalization_index + 1] == "write_destination_run"
 
 
 def test_structured_error_is_preserved(

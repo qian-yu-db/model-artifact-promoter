@@ -44,6 +44,7 @@ from model_artifact_promoter.reconcile import (
     ReconciliationAction,
     ReconciliationDecision,
     decide_reconciliation,
+    finalize_stale_running_runs,
 )
 from model_artifact_promoter.registration import (
     RegisteredDestination,
@@ -429,6 +430,7 @@ def promote_model_version(
                     run_id=destination_run_id,
                 )
             elif decision.action is ReconciliationAction.START_NEW:
+                finalize_stale_running_runs(destination, decision.stale_run_ids)
                 attempt_id = uuid.uuid4().hex
                 _LOGGER.info(
                     "promotion attempt promotion_id=%s attempt_id=%s",
