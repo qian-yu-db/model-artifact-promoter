@@ -9,3 +9,5 @@ htmlcov/
 build/
 dist/
 .model-artifact-promoter/
+.isaac/
+AGENTS.md
