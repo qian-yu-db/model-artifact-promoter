@@ -32,7 +32,7 @@ jobs:
       MAP_DESTINATION_NAMESPACE: ${{ secrets.MAP_DESTINATION_NAMESPACE }}
       MAP_DESTINATION_EXPERIMENT_ROOT: ${{ secrets.MAP_DESTINATION_EXPERIMENT_ROOT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -67,7 +67,7 @@ jobs:
       MAP_SP_DESTINATION_NAMESPACE: ${{ secrets.MAP_SP_DESTINATION_NAMESPACE }}
       MAP_SP_DESTINATION_EXPERIMENT_ROOT: ${{ secrets.MAP_SP_DESTINATION_EXPERIMENT_ROOT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
